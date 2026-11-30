@@ -71,7 +71,11 @@ class QuotaAccountManagerTests(unittest.TestCase):
         controls=[widget for widget in self.widgets(manager.pages[2])
                   if isinstance(widget, ttk.Radiobutton) and widget.cget('text')==title]
         self.assertEqual(len(controls), 1)
-        controls[0].invoke()
+        button=controls[0]
+        self.assertGreaterEqual(button.winfo_reqheight(), manager.px(32))
+        self.assertGreaterEqual(button.winfo_reqwidth(), manager.px(88))
+        button.invoke()
+        self.assertTrue(button.instate(['selected']))
 
     def test_legacy_config_initializes_main_without_dirty_or_write(self):
         before=self.path.read_bytes()
@@ -82,7 +86,7 @@ class QuotaAccountManagerTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         labels=[str(widget.cget('text')) for widget in self.widgets(manager.pages[2])
                 if 'text' in widget.keys()]
-        for text in ('额度显示账号', '主账号', '副账号', '只切换额度展示', '不切换请求账号'):
+        for text in ('额度显示账号', '主账号', '号池当前账号', '只切换额度展示', '不切换请求账号'):
             self.assertIn(text, labels)
 
     def test_legacy_save_persists_main(self):
@@ -95,7 +99,7 @@ class QuotaAccountManagerTests(unittest.TestCase):
     def test_control_roundtrip_preserves_other_settings_and_restores_selection(self):
         manager=self.manager()
         baseline=load_config()
-        for title, account in (('副账号', 'secondary'), ('主账号', 'main'), ('副账号', 'secondary')):
+        for title, account in (('号池当前账号', 'secondary'), ('主账号', 'main'), ('号池当前账号', 'secondary')):
             with self.subTest(account=account):
                 before=self.path.read_bytes()
                 revision=manager.edit_revision
@@ -138,7 +142,7 @@ class QuotaAccountManagerTests(unittest.TestCase):
     def test_atomic_save_failure_keeps_previous_account_and_dirty_edit(self):
         manager=self.manager()
         before=self.path.read_bytes()
-        self.choose(manager, '副账号')
+        self.choose(manager, '号池当前账号')
         with patch.object(Path, 'replace', side_effect=OSError('atomic write failed')):
             self.assertFalse(manager.save())
         self.assertEqual(self.path.read_bytes(), before)
@@ -152,7 +156,7 @@ class QuotaAccountManagerTests(unittest.TestCase):
 
     def test_saves_account_and_realtime_setting_together(self):
         manager=self.manager()
-        self.choose(manager, '副账号')
+        self.choose(manager, '号池当前账号')
         manager.realtime_metrics_enabled.set(False)
         self.assertTrue(manager.save())
         config=load_config()

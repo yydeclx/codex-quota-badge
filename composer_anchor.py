@@ -12,6 +12,7 @@ from uuid import UUID
 
 Rect = tuple[int, int, int, int]
 BLOCKED = object()  # Confirmed obstruction, distinct from an incomplete UIA read.
+COVERED = object()  # Modal surface temporarily hides the existing main composer.
 ABSENT = object()   # A complete editor query found no visible composer.
 NO_MAIN = object()  # A complete query found only a non-main/auxiliary composer.
 
@@ -165,6 +166,17 @@ def _toolbar_gap(window, body, editor, nodes, *, blocked=None):
         if any(not _contains(body, rect) or rect[2] > model[0] for rect in context):
             return blocked
         right = min(rect[0] for rect in context)
+
+    # Newer clients expose context as an unnamed image beside the model.
+    # Reserve the contiguous trailing controls without accepting arbitrary
+    # occupants in the central gap as a valid place to draw.
+    trailing = sorted((n.rect for n in nodes if n.kind in (_BUTTON, _IMAGE)
+                       and _contains(body, n.rect) and n.rect[0] >= permission[2]
+                       and n.rect[2] <= model[0] and n.rect[1] < bottom and top < n.rect[3]),
+                      key=lambda rect: rect[2], reverse=True)
+    for rect in trailing:
+        if 0 <= right - rect[2] <= height / 2:
+            right = min(right, rect[0])
 
     gap = (permission[2], top, right, bottom)
     if not _valid(gap) or any(_valid(n.rect) and _intersects(n.rect, gap) for n in nodes):
@@ -387,8 +399,8 @@ class _UIA:
         if not _valid(window):
             return None
         candidates = list(self.find(stack, root, self.candidates, 32))
-        if any(node.modal or node.role == 'alertdialog' for _, node in candidates):
-            return BLOCKED
+        if any(node.modal or node.role in ('dialog', 'alertdialog') for _, node in candidates):
+            return COVERED
         match = _eligible_editor([(obj, node) for obj, node in candidates if node.role != 'menu'], window)
         if match is None:
             return None if any(_is_editor(node) for _, node in candidates) else ABSENT
@@ -447,7 +459,8 @@ def find_composer_anchor(hwnd: int, *, report_blocked=False, read_chat=False):
         enabled = _signature(user.IsWindowEnabled, W.BOOL, W.HWND)
         minimized = _signature(user.IsIconic, W.BOOL, W.HWND)
         if not visible(hwnd) or not enabled(hwnd) or minimized(hwnd):
-            return ComposerSample(BLOCKED, None) if read_chat else BLOCKED if report_blocked else None
+            state = COVERED if visible(hwnd) and not minimized(hwnd) and not enabled(hwnd) else BLOCKED
+            return ComposerSample(state, None) if read_chat else state if report_blocked else None
         with ExitStack() as stack:
             set_dpi = _signature(user.SetThreadDpiAwarenessContext, _PTR, _PTR)
             previous = set_dpi(C.c_void_p(-4))  # PER_MONITOR_AWARE_V2
@@ -456,7 +469,8 @@ def find_composer_anchor(hwnd: int, *, report_blocked=False, read_chat=False):
             stack.callback(set_dpi, previous)
             sample = _UIA(stack, read_chat=read_chat).sample(hwnd)
         if not visible(hwnd) or not enabled(hwnd) or minimized(hwnd):
-            sample = ComposerSample(BLOCKED, None)
+            state = COVERED if visible(hwnd) and not minimized(hwnd) and not enabled(hwnd) else BLOCKED
+            sample = ComposerSample(state, None)
         if read_chat:
             return sample
         if sample.anchor is ABSENT:

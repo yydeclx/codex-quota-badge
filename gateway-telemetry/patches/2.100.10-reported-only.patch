@@ -1,0 +1,1206 @@
+diff --git a/docs-site/src/content/docs/guides/local-plugins.md b/docs-site/src/content/docs/guides/local-plugins.md
+index fee1e551..0ee97f96 100644
+--- a/docs-site/src/content/docs/guides/local-plugins.md
++++ b/docs-site/src/content/docs/guides/local-plugins.md
+@@ -106,3 +106,44 @@ small interfaces you need locally, as above.
+   plugins and the proxy start normally.
+ - A plugin directory that exists but cannot be read (for example, wrong permissions) is reported at
+   startup rather than treated as empty.
++
++## Pending local companion activity patch
++
++:::note[Local candidate, not an official release]
++The following read-only interface belongs to the local reported-only telemetry candidate. This
++page does not announce its availability in an official opencodex release. It is separate from
++the plugin setup API above and does not enable automatic plugin loading on Windows.
++:::
++
++A compatible candidate exposes `GET /api/system/provider-activity` through the existing
++authenticated management interface. Check `telemetryContract: "reported-only-v1"` before using
++its counters. `schemaVersion: 3` and `supportsLive: true` alone do not identify this contract:
++`supportsLive` indicates that activity observation is enabled, not that the upstream reports
++token counts during generation. The startup setting `OPENCODEX_COMPANION_TELEMETRY=0` disables
++observation and makes `supportsLive` false.
++
++- Without trustworthy upstream usage, a request omits `outputTokens` and returns
++  `usageStatus: "unavailable"` and `usageSource: "unavailable"`. A reader must not substitute
++  character counts, zero tokens or a new tok/s value. It can retain its previous completed result.
++- A trustworthy cumulative count is returned as `outputTokens`, with `usageStatus: "reported"`,
++  `usageSource: "upstream"` and `estimated: false`. The count includes only what the upstream
++  reports; text length never supplies a replacement. Duplicate counts are not added, and lower
++  counts do not overwrite a previously accepted count.
++- In-flight reported rows include `outputTokensAtMs`, the observation time in milliseconds since
++  request admission. It advances only for the first accepted count or a cumulative increase, not
++  for duplicate usage, polling or later text deltas. Use this timestamp as the end of the live
++  rate window so an old count is not divided by a newer output time. Finished rows omit it and
++  continue to use `lastOutputMs` for the final generation window.
++- Native in-flight readings use `response.usage` in existing Responses lifecycle envelopes such
++  as `response.in_progress`; there is no new `response.usage` event. Upstreams that report usage
++  only at completion provide no live numerator. A trusted terminal report of 60 output tokens
++  supplies `outputTokens: 60`, even when all preceding text deltas had no count.
++- Estimated or synthetic usage is rejected. If attempt changes or retries make ownership
++  ambiguous, the current request's count is unavailable. Timing fields (`firstOutputMs`,
++  `genStartMs`, `lastOutputMs`) still describe proxy observations; readers need a valid timing
++  window as well as a reported count before calculating a rate.
++
++The candidate stores no output bodies and starts no telemetry timers. After applying or restoring
++it, leave the running proxy alone and verify the contract after its next normal startup; do not
++issue a restart POST as part of this patch workflow. Real in-flight count availability depends on
++the upstream and has not been established merely by installing the candidate.
+diff --git a/package.json b/package.json
+index d7a70991..d27ad898 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@bitkyc08/opencodex",
+-  "version": "2.100.0",
++  "version": "2.100.10",
+   "description": "Universal provider proxy for OpenAI Codex & Claude Code — use any LLM with Codex CLI/App/SDK and Claude Code",
+   "type": "module",
+   "main": "./bin/package-main.mjs",
+diff --git a/scripts/test-layout/layout.json b/scripts/test-layout/layout.json
+index c9abac57..e6872686 100644
+--- a/scripts/test-layout/layout.json
++++ b/scripts/test-layout/layout.json
+@@ -1402,6 +1402,7 @@
+     "process-control.test.ts": "lib",
+     "process-state.test.ts": "service",
+     "project-config-warnings.test.ts": "codex-integration",
++    "provider-activity.test.ts": "server",
+     "provider-account-quota-persistence.test.ts": "providers",
+     "provider-account-quota-routes.test.ts": "server",
+     "provider-account-quota.test.ts": "providers",
+diff --git a/src/lib/local-management-capability.ts b/src/lib/local-management-capability.ts
+index af548959..828e28ea 100644
+--- a/src/lib/local-management-capability.ts
++++ b/src/lib/local-management-capability.ts
+@@ -13,6 +13,7 @@ export const LOCAL_MANAGEMENT_READ_PATHS = {
+   oauthAccounts: "/api/oauth/accounts",
+   providerKeys: "/api/providers/keys",
+   config: "/api/config",
++  providerActivity: "/api/system/provider-activity",
+   systemMemory: "/api/system/memory",
+   companionSettings: "/api/companion/settings",
+   usage: "/api/usage",
+@@ -47,6 +48,7 @@ function isLocalManagementReadPath(path: string): path is LocalManagementReadPat
+     || path === LOCAL_MANAGEMENT_READ_PATHS.oauthAccounts
+     || path === LOCAL_MANAGEMENT_READ_PATHS.providerKeys
+     || path === LOCAL_MANAGEMENT_READ_PATHS.config
++    || path === LOCAL_MANAGEMENT_READ_PATHS.providerActivity
+     || path === LOCAL_MANAGEMENT_READ_PATHS.systemMemory
+     || path === LOCAL_MANAGEMENT_READ_PATHS.companionSettings
+     || path === LOCAL_MANAGEMENT_READ_PATHS.usage
+diff --git a/src/server/admitted-http-turn.ts b/src/server/admitted-http-turn.ts
+index 9e7567cd..e083f5e8 100644
+--- a/src/server/admitted-http-turn.ts
++++ b/src/server/admitted-http-turn.ts
+@@ -1,3 +1,4 @@
++import { beginProviderActivity, finishProviderActivity } from "./provider-activity";
+ import { normalizeMessagesProxyRefusal } from "../lib/messages-error-body";
+ import { withCors, type RequestPolicyView } from "./auth-cors";
+ import { runAdmittedBodyWork } from "./inbound-body-admission";
+@@ -39,6 +40,9 @@ export function createAdmittedHttpTurn(
+       return withCors(await normalizeMessagesProxyRefusal(req, map(workflowDecisionRefusalResponse(workflow, undefined, refusalLog))), req, policy);
+     }
+     if (workflow?.admitted) lease.attach(workflow.lease);
++    if (refusalLog?.logCtx.inboundProtocol === "responses" && new URL(req.url).pathname === "/v1/responses") {
++      beginProviderActivity(refusalLog.logCtx, refusalLog.requestId, refusalLog.start, req.signal);
++    }
+     try {
+       const response = await runAdmittedBodyWork(req, policy, configuredLimit(), () => work(lease), refusalLog,
+         options?.mapRefusal, options?.onAdmissionError ? error => {
+@@ -53,6 +57,7 @@ export function createAdmittedHttpTurn(
+       if (!lease.isTransferred()) lease.release();
+       return response;
+     } catch (error) {
++      finishProviderActivity(refusalLog?.logCtx, req.signal.aborted ? "aborted" : "failed");
+       lease.release();
+       throw error;
+     }
+diff --git a/src/server/index/websocket-handler.ts b/src/server/index/websocket-handler.ts
+index 2f29e33d..b9502c65 100644
+--- a/src/server/index/websocket-handler.ts
++++ b/src/server/index/websocket-handler.ts
+@@ -1,3 +1,4 @@
++import { beginProviderActivity, observeProviderActivity } from "../provider-activity";
+ import { nativeSteeringUnavailableReason, nativeResponseControlMode, type NativeResponseControl } from "../responses/native-response-control";
+ import { NativeInjectionChannel } from "../responses/native-injection";
+ import { NativeSteeringChannel, NativeSteeringError } from "../responses/native-steering";
+@@ -338,6 +339,7 @@ export function createWebsocketHandler(
+             client: ws.data.client ?? "unknown",
+             inboundProtocol: "responses",
+           };
++          beginProviderActivity(logCtx, requestId, start, turnAbort.signal, "ws");
+           let logged = false;
+           const finalizeLog = (
+             status: number,
+@@ -417,7 +419,8 @@ export function createWebsocketHandler(
+             await sendResponseToWebSocket(ws, response, isCurrent, {
+               // A native-control body is the upstream itself, with no relay tail behind it.
+               untilEof: nativeControl?.relayActive === true, rawUpstream: nativeControl?.relayActive === true,
+-              onSsePayload: payload => {
++              onSsePayload: (payload, parsed) => {
++                observeProviderActivity(logCtx, parsed, "ws");
+                 ws.data.responsesActivity?.observePayload(payload, providerExecuted);
+                 observeLog(payload);
+               },
+diff --git a/src/server/management/system-routes.ts b/src/server/management/system-routes.ts
+index 9ec30172..0db4ebe6 100644
+--- a/src/server/management/system-routes.ts
++++ b/src/server/management/system-routes.ts
+@@ -1,3 +1,4 @@
++import { providerActivitySnapshot } from "../provider-activity";
+ import { currentUpstreamHistorySlim } from "../responses/history-slim";
+ import { codexWsIncrementalStats } from "../responses/codex-ws-incremental";
+ import { responseSpillCodecInfo } from "../../responses/state/spill-codec";
+@@ -68,6 +69,9 @@ function cachedResponseSpillReport(): ResponseSpillDirInspection {
+ 
+ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Response | null> {
+   const { req, url, config, version } = ctx;
++  if (url.pathname === "/api/system/provider-activity" && req.method === "GET") {
++    return jsonResponse(providerActivitySnapshot(), 200, req, config);
++  }
+   if (url.pathname === "/api/system/health" && req.method === "GET") {
+     // Authenticated management counterpart to /healthz. Remote Hub deliberately keeps the
+     // unauthenticated liveness route off its management ingress, while the connected dashboard
+diff --git a/src/server/provider-activity.ts b/src/server/provider-activity.ts
+new file mode 100644
+index 00000000..d9d51887
+--- /dev/null
++++ b/src/server/provider-activity.ts
+@@ -0,0 +1,181 @@
++/** Optional local companion telemetry: bounded numeric state, no payload retention or timers. */
++import type { RequestLogContext } from "./request-log";
++
++const MAX_ACTIVE = 128;
++const MAX_FINISHED = 32;
++const FINISHED_TTL_MS = 10_000;
++const MAX_AGE_MS = 30 * 60_000;
++type Context = Pick<RequestLogContext, "provider" | "model" | "conversationId" | "usage" | "attempts" | "activeAttempt"
++  | "usageFromBridge" | "clientResponseUsage" | "clientSseUsageAlreadyInspected" | "providerAdapter">;
++type Row = {
++  requestId: string; startedAt: number; mono: number; transport: "http" | "ws";
++  context: WeakRef<Context>; initialUsage?: WeakRef<NonNullable<Context["usage"]>>;
++  attempt?: WeakRef<NonNullable<Context["activeAttempt"]>>;
++  outputTokens?: number; outputTokensAtMs?: number; responseId?: string; sequence?: number; attemptOrdinal?: number;
++  ambiguous?: boolean;
++  firstOutputMs?: number; genStartMs?: number; lastOutputMs?: number;
++  cleanup: () => void;
++};
++type Finished = { at: number; value: Record<string, unknown> };
++const active = new Map<string, Row>();
++const byContext = new WeakMap<Context, Row>();
++const finished: Finished[] = [];
++const enabled = process.env.OPENCODEX_COMPANION_TELEMETRY !== "0";
++const CONTENT_EVENTS = new Set(["response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]);
++// Existing Responses lifecycle envelopes, not an invented `response.usage` event.
++const USAGE_EVENTS = new Set(["response.created", "response.in_progress", "response.completed", "response.incomplete", "response.failed"]);
++const elapsed = (row: Row) => Math.max(0, performance.now() - row.mono);
++const label = (value: unknown) => typeof value === "string" && /^[\w./:+ -]{1,100}$/.test(value) ? value : undefined;
++const record = (value: unknown): Record<string, unknown> | undefined =>
++  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
++const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
++
++function sends(context: Context): number {
++  const attempts = context.attempts ?? [];
++  const total = attempts.reduce((n, a) => n + (count(a.sendCount) ? a.sendCount : 0), 0);
++  const current = context.activeAttempt;
++  return total + (current && !attempts.includes(current) && count(current.sendCount) ? current.sendCount : 0);
++}
++
++function checkAttempt(row: Row, context: Context): void {
++  const ordinal = context.activeAttempt?.ordinal;
++  // The context can aggregate physical sends, and rotations mutate the same attempt object.
++  // This tap cannot pair a delayed callback with a retry: fail closed for the whole turn.
++  if (sends(context) > 1 || (row.attemptOrdinal !== undefined && ordinal !== row.attemptOrdinal)
++    || (row.attempt && row.attempt.deref() !== context.activeAttempt)) row.ambiguous = true;
++  if (context.activeAttempt) row.attempt ??= new WeakRef(context.activeAttempt);
++  if (ordinal !== undefined) row.attemptOrdinal ??= ordinal;
++  if (row.ambiguous) { delete row.outputTokens; delete row.outputTokensAtMs; }
++}
++
++function acceptCount(row: Row, value: unknown): void {
++  if (!row.ambiguous && count(value) && (row.outputTokens === undefined || value > row.outputTokens)) {
++    row.outputTokens = value;
++    // Bind the numerator to its observation, not to later unmetered text or repeated snapshots.
++    row.outputTokensAtMs = elapsed(row);
++  }
++}
++
++function estimatedProvider(context: Context): boolean {
++  const adapter = context.providerAdapter ?? context.provider;
++  return /^(kiro|cursor)(-|$)/.test(adapter);
++}
++
++function readContextUsage(row: Row, context: Context, terminal: boolean): void {
++  checkAttempt(row, context);
++  const usage = context.usage;
++  const attempt = context.activeAttempt;
++  // Plain context.usage is not provenance: wire parsing drops estimate flags and retries sum it.
++  // Only raw bridge usage belonging to one current send is eligible. While streaming require
++  // the adapter's explicit upstreamReported proof; the generic bridge callback is terminal-only.
++  if (!usage || usage === row.initialUsage?.deref() || usage.estimated === true
++    || context.usageFromBridge !== true || !attempt || attempt.usage !== usage || sends(context) !== 1
++    || attempt.usageStatus === "estimated" || (!terminal && usage.upstreamReported !== true)
++    || (estimatedProvider(context) && usage.upstreamReported !== true)) return;
++  acceptCount(row, usage.outputTokens);
++}
++
++function readWireUsage(row: Row, context: Context, event: Record<string, unknown>): boolean {
++  const response = record(event.response);
++  const id = response?.id ?? event.response_id;
++  if (id !== undefined) {
++    const safeId = label(id);
++    if (!safeId || (row.responseId !== undefined && row.responseId !== safeId)) return false;
++    row.responseId ??= safeId;
++  }
++  if (count(event.sequence_number)) {
++    if (row.sequence !== undefined && event.sequence_number <= row.sequence) return false;
++    row.sequence = event.sequence_number;
++  }
++  if (typeof event.type !== "string" || !USAGE_EVENTS.has(event.type)
++    || context.usageFromBridge || context.clientResponseUsage || context.clientSseUsageAlreadyInspected
++    || estimatedProvider(context)) return true;
++  const usage = record(response?.usage);
++  if (usage && (usage.estimated === undefined || usage.estimated === false) && count(usage.input_tokens)) {
++    acceptCount(row, usage.output_tokens);
++  }
++  return true;
++}
++
++function project(row: Row, terminalStatus?: string): Record<string, unknown> {
++  const context = row.context.deref();
++  if (context) readContextUsage(row, context, terminalStatus !== undefined);
++  const provider = label(context?.provider) ?? "unknown";
++  const model = label(context?.model);
++  const reported = row.outputTokens !== undefined;
++  return {
++    requestId: row.requestId, provider, model, conversationId: label(context?.conversationId),
++    startedAt: row.startedAt, durationMs: elapsed(row), firstOutputMs: row.firstOutputMs,
++    genStartMs: row.genStartMs, lastOutputMs: row.lastOutputMs,
++    lastOutputAt: row.lastOutputMs === undefined ? null : row.startedAt + row.lastOutputMs,
++    ...(reported ? { outputTokens: row.outputTokens, estimated: false } : {}),
++    ...(reported && terminalStatus === undefined ? { outputTokensAtMs: row.outputTokensAtMs } : {}),
++    usageStatus: reported ? "reported" : "unavailable", usageSource: reported ? "upstream" : "unavailable",
++    retries: Math.max(0, (context ? sends(context) : 0) - 1), ...(terminalStatus ? { terminalStatus } : {}),
++  };
++}
++
++/** Register after admission, before the first upstream wait. The context is only weakly retained. */
++export function beginProviderActivity(context: Context, requestId: string, startedAt: number, signal?: AbortSignal, transport: "http" | "ws" = "http"): void {
++  try {
++    if (!enabled || byContext.has(context) || active.has(requestId) || active.size >= MAX_ACTIVE || signal?.aborted) return;
++    if (!label(requestId) || !Number.isFinite(startedAt)) return;
++    const reference = new WeakRef(context);
++    const onAbort = () => finishProviderActivity(reference.deref(), "aborted");
++    const row: Row = { requestId, startedAt, mono: performance.now(), transport,
++      context: reference, ...(context.usage ? { initialUsage: new WeakRef(context.usage) } : {}),
++      cleanup: () => signal?.removeEventListener("abort", onAbort) };
++    checkAttempt(row, context);
++    active.set(requestId, row); byContext.set(context, row);
++    signal?.addEventListener("abort", onAbort, { once: true });
++  } catch { /* Optional metrics never interrupt inference. */ }
++}
++
++/** Existing transport observation taps only; usage is cumulative, never added per delivery. */
++export function observeProviderActivity(context: Context | undefined, payload: unknown, transport: "http" | "ws" = "http"): void {
++  try {
++    if (!enabled || !context) return;
++    const row = byContext.get(context);
++    if (!row || row.transport !== transport || !payload || typeof payload !== "object") return;
++    const event = record(payload);
++    if (!event) return;
++    checkAttempt(row, context);
++    if (!readWireUsage(row, context, event)) return;
++    if (event.type === "response.output_item.added") { row.genStartMs ??= elapsed(row); return; }
++    if (typeof event.type !== "string" || !CONTENT_EVENTS.has(event.type) || typeof event.delta !== "string" || !event.delta.length) return;
++    const now = elapsed(row);
++    row.firstOutputMs ??= now; row.genStartMs ??= now; row.lastOutputMs = now;
++  } catch { /* Optional metrics never interrupt inference. */ }
++}
++
++export function finishProviderActivity(context: Context | undefined, terminalStatus = "completed"): void {
++  try {
++    if (!context) return;
++    const row = byContext.get(context);
++    if (!row) return;
++    active.delete(row.requestId); byContext.delete(context); row.cleanup();
++    finished.push({ at: performance.now(), value: project(row, terminalStatus) });
++    if (finished.length > MAX_FINISHED) finished.shift();
++  } catch { /* Cleanup is idempotent and cannot alter the final response. */ }
++}
++
++export function providerActivitySnapshot() {
++  const now = performance.now();
++  while (finished.length && now - finished[0]!.at > FINISHED_TTL_MS) finished.shift();
++  for (const [id, row] of active) {
++    if (elapsed(row) > MAX_AGE_MS || !row.context.deref()) {
++      active.delete(id); const context = row.context.deref(); if (context) byContext.delete(context); row.cleanup();
++    }
++  }
++  const requests = [...active.values()].map(row => project(row));
++  const providers: Record<string, { active: number; lastOutputAt: number | null }> = Object.create(null);
++  for (const request of requests) {
++    const key = request.provider as string;
++    const provider = providers[key] ??= { active: 0, lastOutputAt: null };
++    provider.active++;
++    if (typeof request.lastOutputAt === "number") provider.lastOutputAt = Math.max(provider.lastOutputAt ?? 0, request.lastOutputAt);
++  }
++  return { schemaVersion: 3, telemetryContract: "reported-only-v1", pid: process.pid, generatedAt: Date.now(), scope: "responses",
++    source: "provider-activity", supportsLive: enabled, providers, requests,
++    finishedRequests: finished.map(row => row.value), limits: { active: MAX_ACTIVE, finished: MAX_FINISHED } };
++}
+diff --git a/src/server/relay.ts b/src/server/relay.ts
+index c99f4f70..3d085b1f 100644
+--- a/src/server/relay.ts
++++ b/src/server/relay.ts
+@@ -1,3 +1,4 @@
++import { observeProviderActivity } from "./provider-activity";
+ import { carryProxyError } from "../lib/client-error-body";
+ import type { ResponsesTerminalStatus } from "../bridge";
+ import {
+@@ -920,6 +921,7 @@ export function trackSseForRequestLog(
+     onTerminal: reportTerminal,
+     logCtx,
+     onFirstOutput,
++    onParsedPayload: payload => observeProviderActivity(logCtx, payload),
+     collectUsage: () => logCtx?.clientSseUsageAlreadyInspected !== true,
+   });
+ 
+diff --git a/src/server/request-log.ts b/src/server/request-log.ts
+index da38b799..438fa1f2 100644
+--- a/src/server/request-log.ts
++++ b/src/server/request-log.ts
+@@ -1,3 +1,4 @@
++import { finishProviderActivity } from "./provider-activity";
+ import { existsSync, readFileSync } from "node:fs";
+ import { randomBytes } from "node:crypto";
+ import { normalizeRecordedClient, type UsageClient } from "../usage/client";
+@@ -1500,6 +1501,8 @@ function writeFinalRequestLog(
+   const effectiveStatus = attemptStatus === undefined && status >= 500 && logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError)
+     ? 499
+     : status;
++  finishProviderActivity(logCtx, effectiveStatus === 499 ? "aborted"
++    : meta?.terminalStatus ?? (effectiveStatus >= 400 ? "failed" : "completed"));
+   // Locally assigned codes name proxy refusals that status and upstream text cannot reconstruct.
+   const errorCode = logCtx.errorCode ?? bareVerdictRowErrorCode(logCtx) ?? requestLogErrorCode(
+     effectiveStatus,
+diff --git a/src/server/responses/passthrough-dispatch.ts b/src/server/responses/passthrough-dispatch.ts
+index 53915681..072e096f 100644
+--- a/src/server/responses/passthrough-dispatch.ts
++++ b/src/server/responses/passthrough-dispatch.ts
+@@ -1,3 +1,4 @@
++import { observeProviderActivity } from "../provider-activity";
+ import { clientFacingModelText } from "../../lib/error-destination";
+ import { providerAffinityGenerationIsCurrent } from "../../providers/api-key-selection";
+ import { markProxyError } from "../../lib/client-error-body";
+@@ -568,6 +569,7 @@ export async function preparePassthroughExchange(
+     const passiveQuotaObserved = hasPassiveAccountQuota(route.providerName)
+       && route.provider.authMode === "oauth";
+     const noteInspectedPayload = (payload: unknown) => {
++      observeProviderActivity(logCtx, payload);
+       // First terminal stays authoritative even in metadata-only inspection, which
+       // intentionally continues parsing after a failed/incomplete terminal.
+       const terminal = inspectedTerminalStatus(payload);
+diff --git a/src/server/ws-bridge.ts b/src/server/ws-bridge.ts
+index ce2f5752..303f4734 100644
+--- a/src/server/ws-bridge.ts
++++ b/src/server/ws-bridge.ts
+@@ -29,7 +29,7 @@ export { safeResponseHeaders } from "./safe-response-headers";
+ 
+ const OPEN = 1;
+ type ResponsesTerminalReporter = (status: ResponsesTerminalStatus) => void;
+-type ResponsesPayloadObserver = (payload: string) => void;
++type ResponsesPayloadObserver = (payload: string, parsed: unknown) => void;
+ 
+ export interface WsData {
+   client?: UsageClient;
+@@ -391,7 +391,7 @@ export async function pumpResponsesSseToWebSocket(
+     // it always was and is not recorded as a verdict the client never received.
+     if (!(untypedBare && options.rawUpstream)) {
+       try {
+-        options.onSsePayload?.(payload);
++        options.onSsePayload?.(payload, parsed);
+       } catch {
+         /* payload observation must not affect WebSocket delivery */
+       }
+@@ -484,7 +484,7 @@ export function sendResponsesJsonAsEvents(
+   const sendObservedFrame = (payload: Record<string, unknown>) => {
+     const text = JSON.stringify(payload);
+     try {
+-      onPayload?.(text);
++      onPayload?.(text, payload);
+     } catch {
+       /* payload observation must not affect WebSocket delivery */
+     }
+@@ -565,7 +565,7 @@ async function sendResponsesJsonAsLinkEvents(
+         sendJsonFrame(ws, buildWsErrorFrame(502, protocolError("synthesized response event exceeded " + MAX_CLIENT_SSE_FRAME_BYTES + " bytes")));
+         return;
+       }
+-      try { onPayload?.(text); } catch { /* payload observation must not affect WebSocket delivery */ }
++      try { onPayload?.(text, frame); } catch { /* payload observation must not affect WebSocket delivery */ }
+       sendTextFrame(ws, text);
+     }
+     onTerminal?.(finalStatus);
+diff --git a/structure/INDEX.md b/structure/INDEX.md
+index b51f1fa7..7d2e699c 100644
+--- a/structure/INDEX.md
++++ b/structure/INDEX.md
+@@ -145,6 +145,7 @@ The dashboard, the management API, and third-party client config ownership.
+ | [`cli-management.md`](cli-management.md) | Terminal help and capability metadata, management-client output and the generated operating reference. |
+ | [`gui-and-management-api.md`](gui-and-management-api.md) | Dashboard serving, authentication boundaries, /api/* ownership, and startup safety. |
+ | [`provider-completion-diagnostic.md`](provider-completion-diagnostic.md) | Explicit single-model completion test: consent, applicability gate, send-time authority fingerprint, bounded streaming and metadata comparison. |
++| [`provider-activity.md`](provider-activity.md) | Local companion activity: reported-only cumulative token provenance, observation timing, isolation and bounded retention. |
+ | [`dashboard-and-usage.md`](dashboard-and-usage.md) | Dashboard page contracts, usage accounting and request metrics, and per-surface management settings. |
+ | [`usage-client-attribution.md`](usage-client-attribution.md) | Privacy-bounded client labels carried from request ingress into usage records. |
+ | [`quota-pool.md`](quota-pool.md) | The passive GET /api/quota-pool read GOAT consumes (ocx.quota-pool/1): sources, window mapping, absent-not-zero, and the install identity behind homeId and accountRef. |
+@@ -569,6 +570,7 @@ A source area can be described by more than one doc, because these docs are orga
+ | `src/server/ollama-inbound.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
+ | `src/server/ollama-native-paths.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
+ | `src/server/ollama-route-policy.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
++| `src/server/provider-activity.ts` | [`provider-activity.md`](provider-activity.md) |
+ | `src/server/request-log-failure-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
+ | `src/server/request-log.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
+ | `src/server/reserve-capability-startup.ts` | [`codex-reserve-capability.md`](codex-reserve-capability.md) |
+diff --git a/structure/manifest.json b/structure/manifest.json
+index 89416290..dafb2da2 100644
+--- a/structure/manifest.json
++++ b/structure/manifest.json
+@@ -1126,6 +1126,13 @@
+         "src/server/"
+       ]
+     },
++    {
++      "path": "provider-activity.md",
++      "tier": 5,
++      "title": "Reported-only Provider Activity",
++      "scope": "Local companion activity: reported-only cumulative token provenance, observation timing, isolation and bounded retention.",
++      "documents": ["src/server/provider-activity.ts"]
++    },
+     {
+       "path": "dashboard-and-usage.md",
+       "tier": 5,
+diff --git a/structure/provider-activity.md b/structure/provider-activity.md
+new file mode 100644
+index 00000000..2410623a
+--- /dev/null
++++ b/structure/provider-activity.md
+@@ -0,0 +1,54 @@
++# Reported-only provider activity
++
++`src/server/provider-activity.ts` supplies optional, process-local Responses activity snapshots
++for the local companion. `telemetryContract: "reported-only-v1"` identifies the counter contract;
++`schemaVersion: 3` and `supportsLive` remain compatible with the existing activity capability.
++`supportsLive` means observation is enabled, not that every provider supplies live token counts.
++The startup setting `OPENCODEX_COMPANION_TELEMETRY=0` disables admission and observation.
++
++## Counter provenance
++
++The module never estimates tokens from characters, bytes, model names or elapsed time.
++Without a trustworthy cumulative count it omits `outputTokens` and returns `usageStatus` and
++`usageSource` as `unavailable`. A reported count has `usageStatus: "reported"`,
++`usageSource: "upstream"` and `estimated: false`. Consumers must not turn missing counts into
++zero or a current tok/s value; they can retain the last completed request's measured result.
++
++The native wire source is `response.usage` inside existing `response.created`,
++`response.in_progress`, `response.completed`, `response.incomplete` and `response.failed`
++events. Both `input_tokens` and `output_tokens` must be nonnegative safe integers. An estimate
++flag, bridge provenance, synthetic/estimated client usage, an already-inspected client body or
++an estimate-default provider disqualifies that wire reading. No new usage event is defined.
++
++Plain `context.usage` is not source proof: request-log normalization can discard estimate flags,
++and physical sends can be aggregated. Context readings require `usageFromBridge`, a fresh usage
++object owned by the current attempt, exactly one send and no estimate flag. In flight they also
++require the adapter's `upstreamReported` proof. Terminal raw bridge readings on providers without
++an estimated default do not need that extra flag. Cursor and Kiro require it at terminal too.
++Providers without verified in-flight provenance remain unavailable until a trusted terminal
++reading arrives; this contract does not claim any particular live deployment emits such readings.
++
++## Isolation, timing and retention
++
++Counters replace cumulative snapshots; duplicates never add, and lower or invalid counts never
++replace a previous valid count. Response identities and sequence numbers, when present, reject
++foreign or repeated events. Contexts are registered once, transport admission excludes the other
++HTTP/WS tap, and terminal cleanup is idempotent. An attempt replacement, ordinal change or more
++than one physical send invalidates the whole turn's numerator: this tap cannot pair late callbacks
++with individual retries. Counts present before admission cannot leak into the new request.
++
++`firstOutputMs`, `genStartMs` and `lastOutputMs` remain actual proxy observation times. Usage-only
++events do not manufacture output timing. These timestamps are not provider-internal token times.
++In-flight reported rows also expose `outputTokensAtMs`, the request-relative monotonic observation
++time of the first accepted count or a strict cumulative increase. Duplicate, lower or invalid counts,
++polls and text-only deltas leave it unchanged. Readers pair a live numerator with this sample time,
++not a later `lastOutputMs`. Unavailable and terminal rows omit it; final rates use `lastOutputMs`.
++The module retains scalar metadata and weak context/usage/attempt references, never output bodies.
++It installs no timers: snapshots lazily expire active rows after 30 minutes and finished rows after
++10 seconds. Retention is capped at 128 active and 32 finished rows. Abort removes its listener,
++freezes the finished projection and ignores subsequent observations.
++
++`tests/server/provider-activity.test.ts` covers provenance, absent and terminal-only counts,
++in-flight reports, malformed/estimated values, duplicate and regressing counters, attempt changes,
++concurrency, transport isolation, abort, TTL/caps, body retention and the no-timer boundary. Its
++real SSE inspector tests verify the existing envelope and callback ordering without another parser.
+diff --git a/tests/fixtures/test-layout-expected.json b/tests/fixtures/test-layout-expected.json
+index 17881aa7..720012fe 100644
+--- a/tests/fixtures/test-layout-expected.json
++++ b/tests/fixtures/test-layout-expected.json
+@@ -1302,6 +1302,7 @@
+   "probe-lease-dispatch-wiring.test.ts": "routing", "probe-lease.test.ts": "routing",
+   "process-control-graceful.test.ts": "lib", "process-control.test.ts": "lib",
+   "process-state.test.ts": "service", "project-config-warnings.test.ts": "codex-integration",
++  "provider-activity.test.ts": "server",
+   "provider-account-quota-persistence.test.ts": "providers", "provider-account-quota-routes.test.ts": "server",
+   "provider-account-quota.test.ts": "providers", "provider-api-keys.test.ts": "providers",
+   "provider-account-quota-failure-reasons.test.ts": "providers",
+diff --git a/tests/server/provider-activity.test.ts b/tests/server/provider-activity.test.ts
+new file mode 100644
+index 00000000..284cdeb2
+--- /dev/null
++++ b/tests/server/provider-activity.test.ts
+@@ -0,0 +1,622 @@
++import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
++import { pathToFileURL } from "node:url";
++import { repoPath, repoRoot } from "../helpers/repo-root";
++
++// Import with a deterministic startup gate; restore the caller's environment immediately.
++const originalGate = process.env.OPENCODEX_COMPANION_TELEMETRY;
++process.env.OPENCODEX_COMPANION_TELEMETRY = "1";
++const activity = await import("../../src/server/provider-activity");
++if (originalGate === undefined) delete process.env.OPENCODEX_COMPANION_TELEMETRY;
++else process.env.OPENCODEX_COMPANION_TELEMETRY = originalGate;
++const { beginProviderActivity: begin, observeProviderActivity: observe,
++  finishProviderActivity: finish, providerActivitySnapshot: snapshot } = activity;
++const { createSseInspector, trackSseForRequestLog } = await import("../../src/server/relay");
++const { beginRequestAttempt, noteAttemptSend } = await import("../../src/server/request-log");
++type Context = Parameters<typeof begin>[0];
++type Transport = "http" | "ws";
++const epoch = 1_800_000_000_000;
++const maxAge = 30 * 60_000;
++let now = 0;
++let sequence = 0;
++let clock: ReturnType<typeof spyOn>;
++let contexts: Context[] = [];
++
++function context(overrides: Partial<Context> = {}): Context {
++  const value = { provider: "synthetic-provider", model: "gpt-test",
++    conversationId: "synthetic-session", ...overrides } as Context;
++  contexts.push(value);
++  return value;
++}
++function start(value = context(), transport: Transport = "http", signal?: AbortSignal) {
++  const id = `telemetry-test-${++sequence}`;
++  begin(value, id, epoch, signal, transport);
++  return { value, id };
++}
++function delta(value: Context, text: string, transport: Transport = "http", type = "response.output_text.delta") {
++  observe(value, { type, delta: text }, transport);
++}
++function row(id: string) {
++  return snapshot().requests.find(value => value.requestId === id)!;
++}
++function reported(value: Context, output: number, type = "response.in_progress", transport: Transport = "http") {
++  observe(value, { type, response: { id: "resp-test", object: "response",
++    status: type === "response.in_progress" ? "in_progress" : "completed",
++    usage: { input_tokens: 10, output_tokens: output, total_tokens: 10 + output } } }, transport);
++}
++function rawContext(value: Context, output: number, upstreamReported = true) {
++  value.usageFromBridge = true;
++  value.activeAttempt ??= beginRequestAttempt(1, value.provider, value.model, "kiro");
++  value.activeAttempt.sendCount = 1;
++  value.attempts = [value.activeAttempt];
++  value.usage = { inputTokens: 10, outputTokens: output, ...(upstreamReported ? { upstreamReported: true } : {}) };
++  value.activeAttempt.usage = value.usage;
++}
++
++beforeEach(() => {
++  clock = spyOn(performance, "now").mockImplementation(() => now);
++  now += maxAge + 10_001;
++  snapshot();
++});
++afterEach(() => {
++  for (const value of contexts) finish(value);
++  contexts = [];
++  now += maxAge + 10_001;
++  snapshot();
++  clock.mockRestore();
++});
++
++describe("provider activity real timing without token estimates", () => {
++  test("waiting has no first output; first output freezes while last output advances", () => {
++    const { value, id } = start();
++    now += 70;
++    expect(row(id)).toMatchObject({ durationMs: 70, usageStatus: "unavailable",
++      usageSource: "unavailable", lastOutputAt: null });
++    expect(row(id)).not.toHaveProperty("outputTokens");
++    expect(row(id).firstOutputMs).toBeUndefined();
++    now += 30;
++    delta(value, "abcd");
++    expect(row(id)).toMatchObject({ firstOutputMs: 100, genStartMs: 100,
++      lastOutputMs: 100, lastOutputAt: epoch + 100 });
++    now += 80;
++    delta(value, "中文");
++    expect(row(id)).toMatchObject({ firstOutputMs: 100, genStartMs: 100,
++      lastOutputMs: 180, durationMs: 180 });
++    expect(row(id)).not.toHaveProperty("outputTokens");
++  });
++
++  for (const model of ["gpt-test", "kiro/claude-test", "claude-test", "qwen-test"]) {
++    test(`fragments never fabricate tokens for ${model}`, () => {
++      const { value, id } = start(context({ model }));
++      // Script, length and split surrogate pairs have no bearing on reported counts.
++      const text = "ab中韓한ᄀㄱ㐀あカ\u33ff\u4dc0\ud840\udc00🙂xy";
++      for (const unit of text.split("")) delta(value, unit);
++      expect(row(id)).not.toHaveProperty("outputTokens");
++    });
++  }
++
++  test("generation begins before visible output without inventing an early first token", () => {
++    const { value, id } = start();
++    now += 50; observe(value, { type: "response.output_item.added", item: { type: "reasoning" } });
++    expect(row(id).firstOutputMs).toBeUndefined();
++    expect(row(id).genStartMs).toBe(50);
++    now += 1000; delta(value, "abcd");
++    expect(row(id).genStartMs).toBe(50);
++    expect(row(id).firstOutputMs).toBe(1050);
++  });
++
++  test("each supported text, reasoning and tool delta updates timing only", () => {
++    const { value, id } = start();
++    const types = ["response.output_text.delta", "response.reasoning_text.delta",
++      "response.reasoning_summary_text.delta", "response.function_call_arguments.delta",
++      "response.custom_tool_call_input.delta"];
++    for (const type of types) {
++      now += 10; delta(value, "a中", "http", type);
++      expect(row(id).lastOutputMs).toBe((types.indexOf(type) + 1) * 10);
++    }
++    expect(row(id)).not.toHaveProperty("outputTokens");
++  });
++
++  test("empty/malformed deltas and non-output lifecycle, usage, audio and metadata do not count", () => {
++    const { value, id } = start();
++    const ignored: unknown[] = [null, undefined, 42, "text", {}, { delta: "body" },
++      { type: "response.output_text.delta", delta: "" },
++      { type: "response.output_text.delta", delta: { text: "body" } },
++      { type: "response.output_text.delta", delta: 1 }];
++    for (const type of ["response.created", "response.in_progress", "response.completed",
++      "response.failed", "response.output_item.added", "response.output_text.done",
++      "response.usage", "response.output_audio.delta", "ping"]) {
++      ignored.push({ type, delta: "must not count", response: { output: [{ text: "body" }] } });
++    }
++    for (const payload of ignored) observe(value, payload);
++    expect(row(id)).toMatchObject({ usageStatus: "unavailable", lastOutputAt: null });
++    expect(row(id).firstOutputMs).toBeUndefined();
++  });
++});
++
++describe("provider activity isolation and terminal ownership", () => {
++  test("interleaved concurrent requests aggregate independently per provider", () => {
++    const a = start(context({ provider: "provider-a" }));
++    const b = start(context({ provider: "provider-b" }));
++    const c = start(context({ provider: "provider-a" }));
++    delta(a.value, "aaaa"); now += 25; delta(b.value, "中文");
++    reported(a.value, 12); reported(b.value, 24);
++    expect(row(a.id).outputTokens).toBe(12);
++    expect(row(b.id).outputTokens).toBe(24);
++    expect(row(c.id)).not.toHaveProperty("outputTokens");
++    expect(snapshot().providers).toMatchObject({
++      "provider-a": { active: 2, lastOutputAt: epoch },
++      "provider-b": { active: 1, lastOutputAt: epoch + 25 },
++    });
++    finish(a.value);
++    expect(snapshot().providers["provider-a"]?.active).toBe(1);
++    expect(row(b.id)).toBeDefined();
++  });
++
++  test("HTTP/WS taps reject the other transport and repeated admission is idempotent", () => {
++    for (const transport of ["http", "ws"] as const) {
++      const { value, id } = start(undefined, transport);
++      begin(value, `${id}-duplicate`, epoch, undefined, transport);
++      delta(value, "abcd", "http"); delta(value, "abcd", "ws");
++      reported(value, 12, "response.in_progress", transport);
++      reported(value, 99, "response.in_progress", transport === "http" ? "ws" : "http");
++      expect(row(id).outputTokens).toBe(12);
++      expect(row(`${id}-duplicate`)).toBeUndefined();
++    }
++    expect(snapshot().requests).toHaveLength(2);
++  });
++
++  test("duplicate request ids cannot let one context remove another's active row", () => {
++    const a = context(); const b = context();
++    begin(a, "duplicate-id", epoch);
++    begin(b, "duplicate-id", epoch);
++    finish(b, "failed");
++    // A collision may be rejected or tracked under a distinct id, but cannot orphan A.
++    expect(snapshot().requests.some(value => value.requestId === "duplicate-id")).toBe(true);
++    delta(a, "abcd");
++    reported(a, 12);
++    expect(row("duplicate-id").outputTokens).toBe(12);
++  });
++
++  test("abort detaches listeners, freezes terminal output, and repeated finish is harmless", () => {
++    const controller = new AbortController();
++    const remove = spyOn(controller.signal, "removeEventListener");
++    try {
++      const { value, id } = start(undefined, "http", controller.signal);
++      now += 12; delta(value, "abcd"); now += 8;
++      reported(value, 12);
++      controller.abort(); controller.abort(); finish(value, "failed");
++      delta(value, "must not count");
++      expect(row(id)).toBeUndefined();
++      expect(snapshot().finishedRequests).toHaveLength(1);
++      expect(snapshot().finishedRequests[0]).toMatchObject({ requestId: id,
++        terminalStatus: "aborted", durationMs: 20, firstOutputMs: 12, outputTokens: 12 });
++      now += 999;
++      expect(snapshot().finishedRequests[0]?.durationMs).toBe(20);
++      expect(remove).toHaveBeenCalledTimes(1);
++    } finally { remove.mockRestore(); }
++  });
++
++  for (const status of ["failed", "incomplete", "completed"]) {
++    test(`${status} cleans up exactly once, including a later abort`, () => {
++      const controller = new AbortController();
++      const remove = spyOn(controller.signal, "removeEventListener");
++      try {
++        const { value, id } = start(undefined, "http", controller.signal);
++        finish(value, status); finish(value, status); controller.abort();
++        observe(undefined, {}); finish(undefined);
++        expect(row(id)).toBeUndefined();
++        expect(snapshot().finishedRequests).toEqual([expect.objectContaining({ requestId: id, terminalStatus: status })]);
++        expect(remove).toHaveBeenCalledTimes(1);
++      } finally { remove.mockRestore(); }
++    });
++  }
++
++  test("already-aborted signals are never admitted", () => {
++    const controller = new AbortController(); controller.abort();
++    start(undefined, "http", controller.signal);
++    expect(snapshot().requests).toHaveLength(0);
++    expect(snapshot().finishedRequests).toHaveLength(0);
++  });
++
++  test("invalid reported counts stay unavailable; reported zero stays authoritative", () => {
++    for (const count of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, 0]) {
++      const { value } = start();
++      delta(value, "abcd"); reported(value, count, "response.completed"); finish(value);
++      const final = snapshot().finishedRequests.at(-1)!;
++      if (count === 0) expect(final).toMatchObject({ outputTokens: 0, estimated: false, usageStatus: "reported" });
++      else expect(final).not.toHaveProperty("outputTokens");
++    }
++  });
++});
++
++describe("reported-only usage contract", () => {
++  test("contract stays compatible with supportsLive and unavailable means no numerator", () => {
++    const { value, id } = start();
++    expect(snapshot()).toMatchObject({ schemaVersion: 3, supportsLive: true, telemetryContract: "reported-only-v1" });
++    delta(value, "a".repeat(100_000));
++    expect(row(id)).not.toHaveProperty("outputTokens");
++    expect(JSON.stringify(row(id))).not.toContain("tok/s");
++    expect(row(id)).not.toHaveProperty("outputTokensAtMs");
++    finish(value);
++    expect(snapshot().finishedRequests[0]).not.toHaveProperty("outputTokens");
++  });
++
++  test("terminal-only real usage produces 60 tokens without inventing a live count", () => {
++    const { value, id } = start();
++    now += 20; delta(value, "first"); now += 1000; delta(value, "last");
++    expect(row(id)).not.toHaveProperty("outputTokens");
++    now += 500; reported(value, 60, "response.completed"); finish(value);
++    expect(snapshot().finishedRequests[0]).toMatchObject({ outputTokens: 60, usageStatus: "reported",
++      estimated: false, usageSource: "upstream", firstOutputMs: 20, genStartMs: 20, lastOutputMs: 1020 });
++    expect(snapshot().finishedRequests[0]).not.toHaveProperty("outputTokensAtMs");
++  });
++
++  for (const transport of ["http", "ws"] as const) {
++    test(`${transport} binds live counts to their sample time while unmetered output continues`, () => {
++      const { value, id } = start(undefined, transport);
++      now += 10; delta(value, "first", transport);
++      now += 1000; reported(value, 20, "response.in_progress", transport);
++      expect(row(id)).toMatchObject({ outputTokens: 20, outputTokensAtMs: 1010, lastOutputMs: 10 });
++      now += 1000; delta(value, "more without usage", transport);
++      expect(row(id)).toMatchObject({ outputTokens: 20, outputTokensAtMs: 1010, lastOutputMs: 2010 });
++      for (const count of [20, 19, NaN]) {
++        now += 100; reported(value, count, "response.in_progress", transport);
++        expect(row(id)).toMatchObject({ outputTokens: 20, outputTokensAtMs: 1010 });
++      }
++      now += 100; reported(value, 40, "response.in_progress", transport);
++      expect(row(id)).toMatchObject({ outputTokens: 40, outputTokensAtMs: 2410 });
++      now += 100; delta(value, "last", transport);
++      now += 100; reported(value, 60, "response.completed", transport); finish(value);
++      expect(snapshot().finishedRequests[0]).toMatchObject({ outputTokens: 60, lastOutputMs: 2510 });
++      expect(snapshot().finishedRequests[0]).not.toHaveProperty("outputTokensAtMs");
++    });
++  }
++
++  test("context samples timestamp real changes, including zero; polling duplicates cannot advance it", () => {
++    const { value, id } = start();
++    rawContext(value, 0);
++    expect(row(id)).toMatchObject({ outputTokens: 0, outputTokensAtMs: 0 });
++    now += 100; expect(row(id).outputTokensAtMs).toBe(0);
++    value.usage!.outputTokens = 20;
++    expect(row(id)).toMatchObject({ outputTokens: 20, outputTokensAtMs: 100 });
++    now += 200; delta(value, "still generating");
++    expect(row(id)).toMatchObject({ outputTokens: 20, outputTokensAtMs: 100, lastOutputMs: 300 });
++    value.usage!.outputTokens = 19;
++    expect(row(id)).toMatchObject({ outputTokens: 20, outputTokensAtMs: 100 });
++    now += 100; value.usage!.outputTokens = 40;
++    expect(row(id)).toMatchObject({ outputTokens: 40, outputTokensAtMs: 400 });
++  });
++
++  test("native lifecycle usage is cumulative; duplicates and regressing counts never add or roll back", () => {
++    const { value, id } = start();
++    for (const [count, expected] of [[10, 10], [10, 10], [9, 10], [23, 23], [0, 23]]) {
++      reported(value, count); expect(row(id).outputTokens).toBe(expected);
++    }
++    expect(row(id).firstOutputMs).toBeUndefined();
++    expect(row(id).lastOutputAt).toBeNull();
++    reported(value, 60, "response.completed"); finish(value);
++    expect(snapshot().finishedRequests[0]?.outputTokens).toBe(60);
++  });
++
++  test("same sequence delivered twice does not move output time; foreign response ids are ignored", () => {
++    const { value, id } = start();
++    observe(value, { type: "response.created", sequence_number: 0, response: { id: "resp-test", usage: null } });
++    const event = { type: "response.output_text.delta", sequence_number: 1, delta: "text" };
++    now += 10; observe(value, event); now += 1000; observe(value, event);
++    expect(row(id).lastOutputMs).toBe(10);
++    observe(value, { type: "response.in_progress", sequence_number: 3,
++      response: { id: "resp-other", usage: { input_tokens: 1, output_tokens: 999 } } });
++    expect(row(id)).not.toHaveProperty("outputTokens");
++    observe(value, { type: "response.in_progress", sequence_number: 2,
++      response: { id: "resp-test", usage: { input_tokens: 1, output_tokens: 12 } } });
++    expect(row(id).outputTokens).toBe(12);
++  });
++
++  test("wire estimate flags survive log normalization rejection", () => {
++    const { value, id } = start();
++    const inspector = createSseInspector({ logCtx: value,
++      onParsedPayload: payload => observe(value, payload), onTerminal: status => finish(value, status) });
++    try {
++      inspector.feed(new TextEncoder().encode('data: {"type":"response.completed","response":{"id":"resp-test","usage":{"input_tokens":10,"output_tokens":60,"estimated":true}}}\n\n'));
++      // The logging normalizer strips `estimated`; telemetry must use the original envelope.
++      expect(value.usage?.outputTokens).toBe(60);
++      expect(value.usage?.estimated).toBeUndefined();
++      expect(row(id)).toBeUndefined();
++      expect(snapshot().finishedRequests[0]).not.toHaveProperty("outputTokens");
++    } finally { inspector.dispose(); }
++  });
++
++  test("synthetic client usage and bridge zero defaults cannot masquerade as real wire counts", () => {
++    for (const overrides of [{ clientResponseUsage: "estimated" }, { clientResponseUsage: "synthetic" },
++      { usageFromBridge: true }, { clientSseUsageAlreadyInspected: true }, { providerAdapter: "cursor" },
++      { providerAdapter: "kiro" }] as Partial<Context>[]) {
++      const { value, id } = start(context(overrides));
++      reported(value, 0); reported(value, 60, "response.completed");
++      expect(row(id)).not.toHaveProperty("outputTokens");
++      finish(value);
++      expect(snapshot().finishedRequests.at(-1)).not.toHaveProperty("outputTokens");
++    }
++  });
++
++  test("unrecognized usage events and partial or malformed usage are not counts", () => {
++    const { value, id } = start();
++    for (const payload of [
++      { type: "response.usage", usage: { input_tokens: 10, output_tokens: 60 } },
++      { type: "response.output_text.delta", delta: "text", usage: { input_tokens: 10, output_tokens: 60 } },
++      { type: "response.in_progress", response: { usage: { output_tokens: 60 } } },
++      { type: "response.in_progress", response: { usage: { input_tokens: 10, outputTokens: 60 } } },
++      { type: "response.in_progress", response: { usage: { input_tokens: 10, output_tokens: "60" } } },
++    ]) observe(value, payload);
++    expect(row(id)).not.toHaveProperty("outputTokens");
++  });
++
++  test("fresh raw bridge context with explicit upstream provenance supports in-flight reports", () => {
++    const { value, id } = start(context({ providerAdapter: "kiro" }));
++    rawContext(value, 12);
++    expect(row(id).outputTokens).toBe(12);
++    value.usage!.outputTokens = 11;
++    expect(row(id).outputTokens).toBe(12);
++    value.usage!.outputTokens = 24;
++    expect(row(id).outputTokens).toBe(24);
++    finish(value);
++    expect(snapshot().finishedRequests[0]).toMatchObject({ outputTokens: 24, estimated: false });
++  });
++
++  test("unmarked raw bridge counts are accepted only at terminal on non-estimated adapters", () => {
++    const { value, id } = start(context({ providerAdapter: "anthropic" }));
++    rawContext(value, 60, false);
++    expect(row(id)).not.toHaveProperty("outputTokens");
++    finish(value);
++    expect(snapshot().finishedRequests[0]?.outputTokens).toBe(60);
++  });
++
++  test("context without bridge provenance, current-attempt ownership or real usage is unavailable", () => {
++    for (const invalid of ["no-source", "wrong-attempt", "estimated", "provider-default", "zero-send"] as const) {
++      const { value, id } = start(); rawContext(value, 60);
++      if (invalid === "no-source") delete value.usageFromBridge;
++      if (invalid === "wrong-attempt") value.activeAttempt!.usage = { inputTokens: 10, outputTokens: 60 };
++      if (invalid === "estimated") value.usage!.estimated = true;
++      if (invalid === "provider-default") { value.providerAdapter = "cursor"; delete value.usage!.upstreamReported; }
++      if (invalid === "zero-send") value.activeAttempt!.sendCount = 0;
++      expect(row(id)).not.toHaveProperty("outputTokens");
++      finish(value); expect(snapshot().finishedRequests.at(-1)).not.toHaveProperty("outputTokens");
++    }
++  });
++
++  test("pre-admission and reused-context usage cannot leak from the preceding request", () => {
++    const value = context(); rawContext(value, 99);
++    const first = start(value);
++    expect(row(first.id)).not.toHaveProperty("outputTokens");
++    value.usage!.outputTokens = 100;
++    finish(value); expect(snapshot().finishedRequests.at(-1)).not.toHaveProperty("outputTokens");
++    const second = start(value);
++    expect(row(second.id)).not.toHaveProperty("outputTokens");
++    rawContext(value, 12);
++    expect(row(second.id).outputTokens).toBe(12);
++  });
++
++  test("attempt rotation before the first observation is still rejected", () => {
++    const value = context(); rawContext(value, 10);
++    const { id } = start(value);
++    value.activeAttempt!.ordinal++;
++    reported(value, 60);
++    expect(row(id)).not.toHaveProperty("outputTokens");
++  });
++
++  for (const retry of ["send", "ordinal", "roster", "replacement"] as const) {
++    test(`retry ${retry} invalidates counts and never reuses an earlier numerator`, () => {
++      const { value, id } = start(); rawContext(value, 24);
++      expect(row(id).outputTokens).toBe(24);
++      if (retry === "send") noteAttemptSend(value.activeAttempt, undefined);
++      if (retry === "ordinal") value.activeAttempt!.ordinal++;
++      if (retry === "roster") value.attempts!.unshift({ ...value.activeAttempt!, ordinal: 0 });
++      if (retry === "replacement") {
++        value.activeAttempt = { ...value.activeAttempt! };
++        value.attempts = [value.activeAttempt];
++      }
++      expect(row(id)).not.toHaveProperty("outputTokens");
++      rawContext(value, 100); reported(value, 200, "response.completed"); finish(value);
++      expect(snapshot().finishedRequests.at(-1)).not.toHaveProperty("outputTokens");
++      expect(snapshot().finishedRequests.at(-1)).not.toHaveProperty("outputTokensAtMs");
++    });
++  }
++
++  test("HTTP inspector parses in-flight and terminal usage; WS tap sees the same schema before metadata", () => {
++    for (const transport of ["http", "ws"] as const) {
++      const { value, id } = start(undefined, transport);
++      const inspector = createSseInspector({ ...(transport === "http" ? { logCtx: value } : {}),
++        onParsedPayload: payload => observe(value, payload, transport),
++        onTerminal: status => finish(value, status) });
++      try {
++        const feed = (type: string, output: number) => inspector.feed(new TextEncoder().encode(
++          `data: ${JSON.stringify({ type, response: { id: "resp-test", usage: { input_tokens: 10, output_tokens: output } } })}\n\n`));
++        feed("response.in_progress", 20);
++        expect(row(id).outputTokens).toBe(20);
++        feed("response.completed", 60);
++        expect(snapshot().finishedRequests.at(-1)).toMatchObject({ outputTokens: 60, terminalStatus: "completed" });
++      } finally { inspector.dispose(); }
++    }
++  });
++});
++
++describe("provider activity resource and privacy boundaries", () => {
++  test("128 active cap drops overflow and admits again after completion", () => {
++    const admitted = Array.from({ length: 128 }, () => start());
++    const overflow = start();
++    expect(snapshot().limits).toEqual({ active: 128, finished: 32 });
++    expect(snapshot().requests).toHaveLength(128);
++    expect(row(overflow.id)).toBeUndefined();
++    delta(overflow.value, "ignored"); finish(overflow.value);
++    expect(snapshot().finishedRequests).toHaveLength(0);
++    finish(admitted[0]!.value);
++    const replacement = start();
++    expect(snapshot().requests).toHaveLength(128);
++    expect(row(replacement.id)).toBeDefined();
++  });
++
++  test("32 finished cap retains newest rows and expires after 10 seconds without timers", () => {
++    const ids: string[] = [];
++    for (let i = 0; i < 35; i++) {
++      const { value, id } = start(); ids.push(id); finish(value);
++    }
++    expect(snapshot().finishedRequests.map(value => value.requestId)).toEqual(ids.slice(-32));
++    now += 10_000;
++    expect(snapshot().finishedRequests).toHaveLength(32);
++    now += 1;
++    expect(snapshot().finishedRequests).toHaveLength(0);
++  });
++
++  test("30-minute active timeout clears weak-map admission and abort listener lazily", () => {
++    const controller = new AbortController();
++    const remove = spyOn(controller.signal, "removeEventListener");
++    try {
++      const { value, id } = start(undefined, "http", controller.signal);
++      now += maxAge;
++      expect(row(id)).toBeDefined();
++      now += 1;
++      expect(row(id)).toBeUndefined();
++      expect(remove).toHaveBeenCalledTimes(1);
++      expect(snapshot().finishedRequests).toHaveLength(0);
++      reported(value, 99); finish(value);
++      expect(snapshot().finishedRequests).toHaveLength(0);
++      const replacement = start(value);
++      expect(row(replacement.id)).toBeDefined();
++    } finally { remove.mockRestore(); }
++  });
++
++  test("only whitelisted labels and numeric projections escape; payload getters stay unread", () => {
++    const body = "SYNTHETIC_BODY_DO_NOT_RETAIN_中文";
++    const secret = "SYNTHETIC_CREDENTIAL_!@#$";
++    const value = context({ provider: secret, model: "bad\nmodel", conversationId: "x".repeat(101) });
++    Object.assign(value, { requestBody: body, apiKey: secret, headers: { authorization: secret } });
++    const { id } = start(value);
++    const payload = { type: "response.output_text.delta", delta: body,
++      get request() { throw new Error("must not inspect request body"); },
++      get credentials() { throw new Error("must not inspect credentials"); } };
++    observe(value, payload);
++    expect(row(id)).not.toHaveProperty("outputTokens");
++    expect(row(id)).toMatchObject({ provider: "unknown" });
++    expect(row(id).model).toBeUndefined(); expect(row(id).conversationId).toBeUndefined();
++    finish(value);
++    const serialized = JSON.stringify(snapshot());
++    for (const forbidden of [body, secret, "requestBody", "apiKey", "authorization", "credentials", '"delta"']) {
++      expect(serialized).not.toContain(forbidden);
++    }
++  });
++
++  test("the retained activity row contains counts, a weak context and no body or payload", () => {
++    const body = "SYNTHETIC_PRIVATE_BODY_中文".repeat(1_000);
++    const value = context();
++    Object.assign(value, { requestBody: body });
++    let retained: Record<string, unknown> | undefined;
++    const originalSet = WeakMap.prototype.set;
++    const tap = spyOn(WeakMap.prototype, "set").mockImplementation(function (
++      this: WeakMap<WeakKey, unknown>, key: WeakKey, record: unknown,
++    ) {
++      if (key === value) retained = record as Record<string, unknown>;
++      return originalSet.call(this, key, record);
++    });
++    try {
++      const { id } = start(value);
++      delta(value, body);
++      expect(retained).toBeDefined();
++      expect(retained!.context).toBeInstanceOf(WeakRef);
++      for (const field of Object.values(retained!)) {
++        if (typeof field === "number") expect(Number.isFinite(field)).toBe(true);
++        else if (typeof field === "string") expect([id, "http"]).toContain(field);
++        else expect(field instanceof WeakRef || typeof field === "function").toBe(true);
++      }
++      expect(JSON.stringify(retained)).not.toContain(body);
++      expect(row(id)).not.toHaveProperty("outputTokens");
++      finish(value);
++      expect(JSON.stringify(snapshot().finishedRequests)).not.toContain(body);
++    } finally { tap.mockRestore(); }
++  });
++
++  test("non-string labels, invalid ids and invalid start times never serialize as metadata", () => {
++    const value = context({ provider: { secret: "synthetic" }, model: ["model"],
++      conversationId: 42 } as unknown as Partial<Context>);
++    const { id } = start(value);
++    expect(row(id)).toMatchObject({ provider: "unknown" });
++    expect(row(id).model).toBeUndefined(); expect(row(id).conversationId).toBeUndefined();
++    for (const requestId of ["", "bad\nid", "x".repeat(101)]) begin(context(), requestId, epoch);
++    for (const startedAt of [NaN, Infinity, -Infinity]) begin(context(), `invalid-${startedAt}`, startedAt);
++    expect(snapshot().requests).toHaveLength(1);
++  });
++
++  test("registration, observation, finish and snapshot install no timers", () => {
++    const timeout = spyOn(globalThis, "setTimeout");
++    const interval = spyOn(globalThis, "setInterval");
++    try {
++      const { value } = start(); delta(value, "abcd"); snapshot(); finish(value); snapshot();
++      expect(timeout).not.toHaveBeenCalled(); expect(interval).not.toHaveBeenCalled();
++    } finally { timeout.mockRestore(); interval.mockRestore(); }
++  });
++
++  test("startup env=0 hard-disables all activity in an isolated Bun process", () => {
++    const moduleUrl = pathToFileURL(repoPath("src", "server", "provider-activity.ts")).href;
++    const result = Bun.spawnSync([process.execPath, "--eval", `
++      const t = await import(${JSON.stringify(moduleUrl)});
++      const c = { provider: "synthetic", model: "gpt-test" };
++      t.beginProviderActivity(c, "disabled", 100);
++      t.observeProviderActivity(c, { type: "response.output_text.delta", delta: "abcd" });
++      t.finishProviderActivity(c);
++      console.log(JSON.stringify(t.providerActivitySnapshot()));
++    `], { cwd: repoRoot(), env: { SystemRoot: process.env.SystemRoot,
++      OPENCODEX_COMPANION_TELEMETRY: "0" }, stdout: "pipe", stderr: "pipe" });
++    expect(result.exitCode).toBe(0);
++    expect(result.stderr.toString()).toBe("");
++    expect(JSON.parse(result.stdout.toString())).toMatchObject({ supportsLive: false, telemetryContract: "reported-only-v1",
++      requests: [], finishedRequests: [], providers: {} });
++  });
++});
++
++describe("real SSE inspector delivery tap", () => {
++  test("arbitrarily split UTF-8/CRLF frames remain byte-exact and parse once per event", async () => {
++    const { value, id } = start();
++    const text = "abc中文🙂";
++    const wire = new TextEncoder().encode(": keepalive\r\n\r\nevent: response.output_text.delta\r\ndata: "
++      + JSON.stringify({ type: "response.output_text.delta", delta: text })
++      + "\r\n\r\ndata: " + JSON.stringify({ type: "response.completed", response: { status: "completed" } })
++      + "\n\ndata: [DONE]\n\n");
++    let parses = 0;
++    const parse = spyOn(JSON, "parse");
++    const originalParse = parse.getMockImplementation();
++    parse.mockImplementation((...args: Parameters<typeof JSON.parse>) => {
++      parses++; return originalParse!(...args);
++    });
++    const received: number[] = [];
++    const inspector = createSseInspector({
++      onParsedPayload: payload => observe(value, payload),
++      onTerminal: status => finish(value, status),
++    });
++    try {
++      const stream = new ReadableStream<Uint8Array>({ start(controller) {
++        for (const byte of wire) controller.enqueue(Uint8Array.of(byte));
++        controller.close();
++      } });
++      for await (const chunk of stream) {
++        inspector.feed(chunk);
++        received.push(...chunk);
++      }
++      inspector.finish();
++      expect(Uint8Array.from(received)).toEqual(wire);
++      expect(parses).toBe(2);
++      expect(row(id)).toBeUndefined();
++      expect(snapshot().finishedRequests[0]).toMatchObject({ requestId: id,
++        usageStatus: "unavailable", terminalStatus: "completed" });
++      expect(snapshot().finishedRequests[0]).not.toHaveProperty("outputTokens");
++    } finally { inspector.dispose(); parse.mockRestore(); }
++  });
++
++  test("existing request-log delivery wrapper counts HTTP only and preserves bytes", async () => {
++    const { value, id } = start();
++    const wire = new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"abcd"}\n\n');
++    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(wire); controller.close(); } });
++    const tracked = trackSseForRequestLog(body, status => finish(value, status), () => finish(value, "aborted"),
++      value as Parameters<typeof trackSseForRequestLog>[3]);
++    expect(new Uint8Array(await new Response(tracked).arrayBuffer())).toEqual(wire);
++    expect(snapshot().finishedRequests[0]).toMatchObject({ requestId: id, usageStatus: "unavailable", terminalStatus: "incomplete" });
++    expect(snapshot().finishedRequests[0]).not.toHaveProperty("outputTokens");
++  });
++});
+diff --git a/tests/server/server-management-auth.test.ts b/tests/server/server-management-auth.test.ts
+index 6469416e..74f67037 100644
+--- a/tests/server/server-management-auth.test.ts
++++ b/tests/server/server-management-auth.test.ts
+@@ -279,6 +279,18 @@ describe("management and data-plane credential separation", () => {
+       };
+     };
+     try {
++      const activityPath = LOCAL_MANAGEMENT_READ_PATHS.providerActivity;
++      const activityUrl = new URL(activityPath, server.url);
++      expect((await fetch(activityUrl)).status).toBe(503);
++      const activityHeaders = headersFor(activityPath, server.port, "T".repeat(43));
++      expect((await fetch(activityUrl, { method: "POST", headers: activityHeaders })).status).toBe(503);
++      const activity = await fetch(activityUrl, { headers: activityHeaders });
++      expect(activity.status).toBe(200);
++      expect(await activity.json()).toMatchObject({
++        schemaVersion: 3, source: "provider-activity", pid: process.pid, scope: "responses",
++      });
++      expect((await fetch(activityUrl, { headers: activityHeaders })).status).toBe(503);
++
+       const memoryHeaders = headersFor(LOCAL_MANAGEMENT_READ_PATHS.systemMemory);
+       const memory = await fetch(new URL(LOCAL_MANAGEMENT_READ_PATHS.systemMemory, server.url), {
+         headers: memoryHeaders,

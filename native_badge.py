@@ -45,6 +45,22 @@ class NMHDR(C.Structure):
 def rgb(r, g, b):
     return r | g << 8 | b << 16
 
+
+def raise_child_above_host_content(user, hwnd, host, companions=()):
+    """Keep a shared companion band above the renderer, without sibling fights."""
+    if not hwnd or not host or user.GetParent(hwnd)!=host:return False
+    user.GetWindow.argtypes=[W.HWND,W.UINT];user.GetWindow.restype=W.HWND
+    ignored={h for h in companions if h}
+    above=user.GetWindow(hwnd,3)
+    seen={hwnd}
+    while above and above in ignored:
+        if above in seen:return False
+        seen.add(above)
+        above=user.GetWindow(above,3)
+    if above:
+        return bool(user.SetWindowPos(hwnd,0,0,0,0,0,0x13))
+    return False
+
 def write_runtime_json(path,data):
     """Best-effort UI snapshots: one atomic attempt, no sleep on the message loop."""
     temp=path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
@@ -298,10 +314,9 @@ class Badge:
     def ensure_child_front(self):
         """Electron can recreate/reorder its renderer above our visible child."""
         if not self.hwnd or not self.target or not self.win.u.IsWindow(self.hwnd):return
-        if self.win.u.GetParent(self.hwnd)!=self.target:return
-        self.win.u.GetWindow.argtypes=[W.HWND,W.UINT];self.win.u.GetWindow.restype=W.HWND
-        if self.win.u.GetWindow(self.hwnd,3):  # GW_HWNDPREV: a sibling is above us
-            self.win.u.SetWindowPos(self.hwnd,0,0,0,0,0,0x13)  # top sibling, no activate/move/size
+        composer=getattr(self,'composer_usage',None)
+        companions=(getattr(composer,'window',None),getattr(composer,'popup',None))
+        raise_child_above_host_content(self.win.u,self.hwnd,self.target,companions)
 
     def layout(self):
         if not self.hwnd or not self.win.u.IsWindow(self.hwnd) or self.win.u.IsIconic(self.target):
@@ -326,7 +341,9 @@ class Badge:
             if event == 3 and not self.test_host:
                 if self.win.is_codex(hwnd):
                     self.attach(hwnd)
-            elif event in (0x8000,0x8002,0x8004) and hwnd!=self.hwnd and obj==0 and child==0 and (hwnd==self.target or self.win.u.GetParent(hwnd)==self.target):
+            elif event in (0x8000,0x8002,0x8004) and hwnd not in (
+                    self.hwnd,getattr(getattr(self,'composer_usage',None),'window',None),
+                    getattr(getattr(self,'composer_usage',None),'popup',None)) and obj==0 and child==0 and (hwnd==self.target or self.win.u.GetParent(hwnd)==self.target):
                 self.ensure_child_front()
             elif event == 0x800B and hwnd == self.target and obj == 0 and child == 0:
                 self.layout()

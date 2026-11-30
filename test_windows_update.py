@@ -103,6 +103,11 @@ class WindowsUpdateTests(unittest.TestCase):
             (directory / "manage.py").write_text(MANAGE, encoding="utf-8")
         (self.source / "start.ps1").write_text(start_sentinel("new-start.json"), encoding="utf-8")
         (self.target / "start.ps1").write_text(start_sentinel("old-start.json"), encoding="utf-8")
+        # Entry reconciliation has its own isolated registry tests. This update
+        # fixture must not inspect or register the user's real login entries.
+        (self.source / "composer-inline-validation/install-codex-entry.ps1").write_text(
+            "param([switch]$Reconcile)\nif (-not $Reconcile) { throw 'Expected reconcile only' }\nexit 0\n",
+            encoding="utf-8")
         self.legacy(False)
         # Even an accidentally supplied package copy must never be deployed.
         (self.source / "window-mode.json").write_text('{"mode":"owned-popup"}', encoding="utf-8")

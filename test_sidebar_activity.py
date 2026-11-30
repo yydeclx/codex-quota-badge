@@ -9,6 +9,33 @@ from unittest.mock import patch
 from sidebar_activity import ACTIVITY_PATH,ProviderActivity,activity_from_logs,read_activity,read_local
 from sidebar_telemetry import Telemetry
 class ActivityTests(unittest.TestCase):
+    def test_pool_members_reach_generic_card_but_account_queries_stay_exact(self):
+        d={'schemaVersion':3,'scope':'responses','generatedAt':100000,'supportsLive':True,
+           'providers':{'openai-p123abc':{'active':1,'lastOutputAt':99900},
+                        'openai-p456def':{'active':2,'lastOutputAt':98000},'SKG':{'active':1}},
+           'requests':[{'provider':'openai-p123abc','requestId':'a','outputTokens':20},
+                       {'provider':'openai-p456def','requestId':'b','outputTokens':30},
+                       {'provider':'SKG','requestId':'c'}],
+           'finishedRequests':[{'provider':'openai-p123abc','requestId':'d'}]}
+        a=ProviderActivity(lambda:d,lambda:100);a._refresh()
+        self.assertEqual(a.count('openai'),3)
+        self.assertEqual(a.state('openai'),'output')
+        self.assertEqual(a.count('openai-p123abc'),1)
+        self.assertEqual([r['requestId'] for r in a.details('openai')['requests']],['a','b'])
+        self.assertEqual([r['outputTokens'] for r in a.details('openai')['requests']],[20,30])
+        self.assertEqual([r['requestId'] for r in a.details('openai-p123abc')['requests']],['a'])
+        self.assertEqual([r['requestId'] for r in a.details('openai')['finishedRequests']],['d'])
+        self.assertEqual(len(a.details(None)['requests']),3)
+        self.assertEqual(len(a.details('SKG')['requests']),1)
+        self.assertEqual(a.details('openai-p000000')['requests'],[])
+
+    def test_account_aliases_and_similar_custom_names_are_not_confused(self):
+        d={'schemaVersion':3,'scope':'responses','providers':{'chatgpt-main':{'active':1},
+           'openai-multi-p123abc':{'active':1},'openai-p123abc-custom':{'active':7}}}
+        a=ProviderActivity(lambda:d);a._refresh()
+        self.assertEqual(a.count('openai'),2)
+        self.assertEqual(a.count('openai-p123abc-custom'),7)
+
     def test_trend_uses_local_timezone_for_freshness(self):
         import datetime as dt
         today=dt.datetime.now().astimezone().date();labels=[(today-dt.timedelta(days=6-i)).strftime('%m/%d') for i in range(7)]

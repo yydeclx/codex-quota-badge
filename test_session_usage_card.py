@@ -2,7 +2,7 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from session_usage_card import render_session_card
 from session_usage_view import SessionUsageMonitor, format_view, turn_timing
@@ -31,7 +31,7 @@ class SessionUsageCardTests(unittest.TestCase):
                    'firstOutputMs': 450, 'lastOutputMs': 1700, 'outputTokens': 125, 'estimated': True}
         live = {'supportsLive': True, 'requests': [current, {**current, 'conversationId': 'other', 'startedAt': 3500}]}
         self.assertEqual(turn_timing(SESSION, ENDED, [done, other], live)['speed'], '52 tok/s')
-        self.assertEqual(turn_timing(SESSION, ACTIVE, [done, other], live)['speed'], '约 100 tok/s')
+        self.assertEqual(turn_timing(SESSION, ACTIVE, [done, other], live)['speed'], '—')
         self.assertEqual(turn_timing(SESSION, ACTIVE, [done, other], live)['first'], '0.5s')
         self.assertEqual(turn_timing(SESSION, ACTIVE, [done, other]), {})
         self.assertEqual(turn_timing(SESSION, {**ENDED, 'completed_at': None}, [done], live), {})
@@ -54,11 +54,46 @@ class SessionUsageCardTests(unittest.TestCase):
         self.assertEqual(waiting['metrics']['speed_label'], '上次输出速度')
         self.assertIn('等待', waiting['metrics']['timing'])
         self.assertEqual(waiting['turns'][0]['metrics'][5][1], '—')
-        self.assertEqual(view_with([request])['metrics']['speed'], '约 100 tok/s')
+        self.assertEqual(view_with([request])['metrics']['speed'], '52 tok/s')
         self.assertEqual(view_with([])['metrics']['speed'], '52 tok/s')
         self.assertEqual(format_view([], None, SESSION['id'], telemetry, None)['summary_speed'], '—')
         self.assertEqual(format_view([], {**SNAPSHOT, 'status': 'loading'}, SESSION['id'], telemetry, None)['summary_speed'], '52 tok/s')
         self.assertEqual(format_view([], None, 'other-thread', telemetry, None)['summary_speed'], '999 tok/s')
+
+    def test_running_request_replaces_speed_and_excludes_later_or_failed_history(self):
+        success = dict(conversationId='one', timestamp=3100, outcome='completed', decodeTokPerSecond=48)
+        failed = dict(success, timestamp=3200, outcome='failed', decodeTokPerSecond=99)
+        future = dict(success, timestamp=3700, decodeTokPerSecond=88)
+        current = dict(conversationId='one', startedAt=3300)
+        telemetry = Mock(session_samples=lambda _: [success, failed, future])
+        live = Mock(details=lambda _: {'requests': [current]})
+        def metrics(output):
+            with patch('session_usage_view.request_metrics', return_value={
+                    'output': output, 'request': current, 'first': '0.2s', 'finished': False}):
+                return format_view([], SNAPSHOT, 'one', telemetry, live)['metrics']
+        self.assertEqual(metrics('82 tok/s')['speed'], '82 tok/s')
+        for missing in ('约 82 tok/s', '—', '暂无增量'):
+            value = metrics(missing)
+            self.assertEqual((value['speed'], value['speed_label']), ('48 tok/s', '上次输出速度'))
+            self.assertIsNone(value['detail']['speed_value'])
+        telemetry.session_samples = lambda _: [failed, future]
+        self.assertEqual(metrics('—')['speed'], '—')
+
+    def test_reported_rate_and_previous_success_from_terminal_notifications(self):
+        current = dict(conversationId='one', startedAt=3200, firstOutputMs=200, lastOutputMs=1700,
+                       durationMs=1800, usageStatus='reported', outputTokens=150, estimated=False)
+        finished = dict(current, startedAt=3050, outputTokens=90, terminalStatus='completed')
+        failed = dict(finished, startedAt=3150, outputTokens=900, terminalStatus='failed')
+        other = dict(finished, startedAt=3180, conversationId='other')
+        state = {'requests': [current], 'finishedRequests': [finished, failed, other]}
+        def view():
+            return format_view([], SNAPSHOT, 'one', None, Mock(details=lambda _: state))
+        self.assertEqual(view()['metrics']['speed'], '100 tok/s')
+        current['usageStatus'] = 'estimated'
+        self.assertEqual(view()['metrics']['speed'], '60 tok/s')
+        self.assertEqual(view()['metrics']['speed_label'], '上次输出速度')
+        state['stale'] = True
+        self.assertEqual(view()['metrics']['speed'], '—')
 
     def test_turn_indicator_does_not_inherit_a_previous_or_unknown_chat_state(self):
         self.assertEqual(format_view([], SNAPSHOT, SESSION['id'], None, None)['turn_state'], 'active')

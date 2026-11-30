@@ -79,14 +79,13 @@
           || body.closest('[data-floating-chat-surface], [data-composer-floating-surface="true"], [role="dialog"]')) continue;
       const home = Boolean(body.closest('[class~="group/home-composer-layout"], [class~="home-composer-anchor"], [class~="sm:home-composer-centered"]'));
       const footer = body.closest('[data-thread-scroll-footer="true"]');
-      if (!home && (!footer || !footer.closest('[data-app-shell-active-page="true"]'))) continue;
+      if (!home && !footer) continue;
       const right = body.querySelector('[data-composer-trailing-controls]');
       const left = body.querySelector('[data-composer-leading-controls]');
-      if (!visible(right) || !visible(left) || right.parentElement !== left.parentElement) continue;
-      const layout = right.parentElement;
-      if (layout.dataset.composerLayout !== 'multiline' && !['stacked','responsive'].includes(layout.dataset.composerRows)) continue;
-      if (Math.abs(left.getBoundingClientRect().bottom - right.getBoundingClientRect().bottom) > 12) continue;
-      candidates.push({body, right, home, rect: body.getBoundingClientRect()});
+      if (!visible(right)) continue;
+      const sameRow = visible(left) && right.parentElement === left.parentElement
+        && Math.abs(left.getBoundingClientRect().bottom - right.getBoundingClientRect().bottom) <= 12;
+      candidates.push({body, right, home, gap: sameRow && findGapHost(right), rect: body.getBoundingClientRect()});
     }
     candidates.sort((a, b) => a.rect.left - b.rect.left);
     const first = candidates[0];
@@ -99,8 +98,16 @@
 
   function sync() {
     frame = 0;
+    // Modals temporarily make the background inaccessible. Keep the sampled
+    // view inside the same composer while its overlay owns keyboard focus.
+    const owner = slot?.closest('[data-composer-body]');
+    if (enabled && owner?.isConnected && !owner.closest('[data-app-shell-active-page="false"]')
+        && (slot.closest('[inert],[aria-hidden="true"]')
+          || (!visible(slot) && root.querySelector('dialog:modal,[aria-modal="true"]')))) return;
     const hit = enabled && findMain();
-    const host = hit && findGapHost(hit.right);
+    // Responsive toolbars can place the controls in separate wrappers.
+    // Keep the widget inside this composer when it has no shared flex gap.
+    const host = hit && (hit.gap || hit.body);
     if (!host) {
       clearSlot();
       if (state) { state = null; route = null; value = null; generation++; inline.setContext(null); }
@@ -118,7 +125,8 @@
       if (!slot) {
         slot = document.createElement('div'); slot.setAttribute('data-codex-inline-slot', '');
       }
-      host.prepend(slot);
+      if (hit.gap) host.prepend(slot);
+      else host.append(slot);
     }
     if (key !== route || changedSlot) {
       if (state?.id !== id || state?.draft !== next.draft) { generation++; value = null; }
@@ -133,6 +141,8 @@
     const gap = slot.getBoundingClientRect(), rect = pill.getBoundingClientRect();
     const label = pill.querySelector('span');
     return {slotWidth: Math.round(gap.width), pillWidth: Math.round(rect.width),
+      inComposer: Boolean(slot.closest('[data-composer-body]')),
+      position: getComputedStyle(slot).position,
       centerOffset: Math.round(rect.x + rect.width / 2 - gap.x - gap.width / 2),
       labelClipped: label.scrollWidth > label.clientWidth};
   }

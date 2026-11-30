@@ -36,7 +36,7 @@ $programFiles = @(
     'version.py', 'quota_badge.py', 'quota_styles.py', 'native_badge.py',
     'sidebar_plugin.py', 'sidebar_compat.py', 'window_mode.py', 'sidebar_activity.py', 'sidebar_context.py',
     'font_fallback.py', 'quota_accounting.py', 'quota_attribution.py', 'quota_evidence.py', 'quota_native_evidence.py',
-    'sidebar_data.py', 'sidebar_details.py', 'sidebar_manager.py',
+    'sidebar_data.py', 'sidebar_details.py', 'runtime_health.py', 'sidebar_manager.py',
     'sidebar_modules.py', 'sidebar_options.py', 'sidebar_startup.py',
     'sidebar_styles.py', 'sidebar_telemetry.py','live_metrics.py', 'sidebar_transparency.py',
     'session_usage.py', 'session_usage_card.py', 'session_usage_view.py', 'composer_usage.py', 'composer_anchor.py', 'composer_font.py',
@@ -44,6 +44,8 @@ $programFiles = @(
     'sidebar_maintenance.py',
     'sidebar_supervisor.py',
     'reset_signals.py',
+    'gateway_delta.py', 'gateway_patch.py',
+    'gateway-patches/ocx-2.100.10-reported-only.ocxpatch',
     'update_client.py', 'update_prompt.py', 'mac_sidebar.py',
     'start-mac.sh', 'install-mac.sh', 'update-mac.sh',
     'ui_presence.py', 'ui_render.py', 'manager_icons.py', 'manager_widgets.py',
@@ -51,13 +53,17 @@ $programFiles = @(
     'install.ps1', 'update.ps1', 'PORTABLE-INSTALL.md', 'README.md',
     'codex-monochrome.ico', 'codex-original.ico', 'package-manifest.json',
     'composer-inline-validation/start-inline.ps1',
+    'composer-inline-validation/install-codex-entry.ps1',
+    'composer-inline-validation/inline-supervisor.ps1',
     'composer-inline-validation/launch.py',
     'composer-inline-validation/devtools_pipe.py',
     'composer-inline-validation/usage_bridge.py',
-    'composer-inline-validation/legacy-widget.js',
-    'composer-inline-validation/codex-host.js'
+    'composer-inline-validation/legacy-widget.mjs',
+    'composer-inline-validation/codex-host.mjs'
 )
 $programDirectories = @('.codex-plugin', 'skills')
+# gateway-patch-config.json and gateway-patch-status.json are per-installation
+# preservedFiles. Never stage them or overwrite this machine's explicit opt-in.
 
 foreach ($relativePath in $programFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot $relativePath) -PathType Leaf)) {
@@ -118,6 +124,10 @@ try {
     foreach ($relativeDirectory in $programDirectories) {
         Copy-Item -LiteralPath (Join-Path $sourceRoot $relativeDirectory) -Destination $stageRoot -Recurse -Force
     }
+
+    # Inspect bytes only: never apply a gateway patch or change opt-in here.
+    & $python -B (Join-Path $stageRoot 'gateway_delta.py') inspect (Join-Path $stageRoot 'gateway-patches/ocx-2.100.10-reported-only.ocxpatch') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '网关增量包校验失败，目标安装未修改。' }
 
     $stagedPythonFiles = @(Get-ChildItem -LiteralPath $stageRoot -Filter '*.py' -File -Recurse | Select-Object -ExpandProperty FullName)
     if ($stagedPythonFiles.Count -eq 0) { throw '更新包内没有可校验的 Python 程序。' }
@@ -186,6 +196,10 @@ try {
     & $python -m py_compile @targetPythonFiles
     if ($LASTEXITCODE -ne 0) { throw '更新后的程序未通过 py_compile。' }
 
+    # Keep DOM guard and sidebar logon choices, including disabled/absent entries.
+    # Reconciliation never stops the active guard, client or pipe bridge.
+    & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $targetRoot 'composer-inline-validation/install-codex-entry.ps1') -Reconcile
+    if ($LASTEXITCODE -ne 0) { throw 'DOM 底栏启动入口核验失败。' }
     Start-Sidebar
     Write-Output "更新完成并已重启侧栏。备份目录：$backupRoot"
     Write-Output '已保留 sidebar-config.json、额度历史、提醒状态、连接历史以及现有状态和日志。'

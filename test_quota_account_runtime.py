@@ -1,6 +1,10 @@
 import queue
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+import json
+import os
+from pathlib import Path
+import tempfile
 from native_badge import Badge
 from sidebar_plugin import SidebarPlugin
 
@@ -15,6 +19,28 @@ class AccountRuntimeTests(unittest.TestCase):
         b.update_visual=MagicMock();b.write_status=MagicMock();b.log_error=MagicMock()
         b.pending_settlement=None;b.last_quota_remaining=None
         return b
+
+    def test_pool_switch_discards_old_balance_and_inflight_result(self):
+        b=self.badge()
+        b.config['quotaAccount']='secondary'
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, OPENCODEX_HOME=directory):
+            path=Path(directory)/'config.json'
+            for index, ident in enumerate(('one','two',None)):
+                path.write_text(json.dumps({'activeCodexAccountId':ident,'codexAccounts':[
+                    {'id':v,'isMain':False} for v in ('one','two')]}))
+                os.utime(path,(1800000000+index,1800000000+index))
+                old=b.quota_generation
+                b.data={'remaining':10}
+                b.next_pool_check=0
+                b.check_pool_selection()
+                self.assertIsNone(b.data)
+                self.assertEqual(b.quota_generation,old+1)
+                b.results.put(({'remaining':10},False,old))
+                Badge.window_proc(b,1,0x8001,0,0)
+                self.assertIsNone(b.data)
+                b.next_pool_check=0
+                b.check_pool_selection()
+                self.assertEqual(b.quota_generation,old+1)
 
     def test_late_success_and_failure_never_override_new_selection(self):
         for data,error in (({'remaining':50},False),(None,'TimeoutError')):

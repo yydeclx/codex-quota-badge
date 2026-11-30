@@ -192,8 +192,8 @@ class DisabledWorkTests(unittest.TestCase):
             call=fixture.render({'requests':[{'startedAt':1}]},history)
         self.assertIsNone(call.kwargs['activity_status'])
         self.assertIsNone(call.kwargs['live_first']);self.assertIsNone(call.kwargs['live_output'])
-        self.assertIn('输出约 20 tok/s',call.kwargs['speed'])
-        self.assertEqual(call.kwargs['previous_speed'],'约 10 tok/s')
+        self.assertIn('输出 20 tok/s',call.kwargs['speed'])
+        self.assertEqual(call.kwargs['previous_speed'],'10 tok/s')
 
 
 if __name__=='__main__':unittest.main()

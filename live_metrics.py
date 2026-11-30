@@ -1,6 +1,18 @@
 """Format scalar request samples without mixing requests or clock domains."""
 import hashlib
 import math
+import re
+
+
+def provider_name(name):
+    name=re.sub(r'-p[0-9a-f]{6}$','',name)
+    if name in ('openai-main','chatgpt-main','openai-multi-main'):name=name[:-5]
+    return 'openai' if name in ('chatgpt','openai-multi') else name
+
+
+def provider_matches(actual, requested):
+    # Generic cards aggregate pool members; explicit account queries stay exact.
+    return isinstance(actual,str) and (actual==requested or provider_name(actual)==requested)
 
 
 def nonnegative(value):
@@ -12,6 +24,21 @@ def conversation_matches(stored,task):
     return bool(stored and any(isinstance(identity,str) and identity and
         stored in (identity,hashlib.sha256(identity.encode('utf-8')).hexdigest()[:32])
         for identity in (task.get('id'),task.get('innerId'))))
+
+
+def reported_rate(record, usage, end, duration):
+    """Use the reported count and observed output window of one request."""
+    if (record.get('usageStatus') != 'reported' or record.get('estimated')
+            or usage.get('estimated') or record.get('usageSource') == 'characters'):
+        return None
+    count = usage.get('outputTokens')
+    begin = record.get('genStartMs')
+    if not nonnegative(begin):
+        begin = record.get('firstOutputMs')
+    if (not nonnegative(count) or count <= 0 or not nonnegative(begin)
+            or not nonnegative(end) or end <= begin or (nonnegative(duration) and end > duration)):
+        return None
+    return count * 1000 / (end - begin)
 
 
 def request_metrics(details):
@@ -45,15 +72,12 @@ def request_metrics(details):
     if has_output:
         output_text='已结束' if finished else '输出中…' if state=='output' else '暂无增量'
         if not nonnegative(tokens):output_text='未提供'
-        # The numerator and denominator belong to the same captured sample.
-        # A frozen sample must not slow down just because the UI repaints.
-        begin=request.get('genStartMs')
-        if not nonnegative(begin):begin=first
-        end=last if nonnegative(last) else elapsed
-        if (request.get('usageStatus')!='unsupported' and nonnegative(tokens) and tokens>0
-                and nonnegative(begin) and nonnegative(end) and end-begin>=1000
-                and (not nonnegative(elapsed) or end<=elapsed)):
-            output_text=f'约 {tokens*1000/(end-begin):.0f} tok/s'
+    # A reported counter belongs to its own observation time. Later text-only
+    # events must not fabricate a falling speed from an unchanged numerator.
+    end = request.get('outputTokensAtMs', last) if not finished else last
+    rate = reported_rate(request, request, end, elapsed)
+    if rate is not None and not details.get('stale'):
+        output_text = f'{rate:.0f} tok/s'
     return {'first':first_text,'output':output_text,'state':state,'request':request,'finished':finished}
 
 

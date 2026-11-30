@@ -1,14 +1,10 @@
 """Opt-in validation in the normal Windows Codex profile."""
 import argparse
-from contextlib import closing
-import ctypes as C
-from ctypes import wintypes as W
 import json
 import msvcrt
 import os
 from pathlib import Path
 from queue import Empty
-import sqlite3
 import subprocess
 import tempfile
 import traceback
@@ -99,55 +95,26 @@ def read_renderer_asset(path):
 
 def source():
     return '\n'.join(('(() => {', *(read_renderer_asset(HERE / name) for name in
-                                    ('legacy-widget.js', 'codex-host.js')), '})();'))
+                                    ('legacy-widget.mjs', 'codex-host.mjs')), '})();'))
 
 
 def send(dev, sid, method, obj):
     dev.evaluate(sid, 'window.__codexInlineUsageTest?.' + method + '(' + json.dumps(obj) + ')')
 
 
-def desktop_idle(home, guard):
-    path=(home/'thread_history_1.sqlite').resolve().as_uri()+'?mode=ro'
-    with closing(sqlite3.connect(path,uri=True,timeout=.4)) as db:
-        if guard:
-            row=db.execute('SELECT status FROM thread_turns WHERE thread_id=? ORDER BY started_at DESC, rollout_ordinal DESC LIMIT 1',(guard,)).fetchone()
-            if not row or row[0]=='inProgress':return False
-        return not db.execute("SELECT 1 FROM thread_turns WHERE status='inProgress' AND started_at>=? LIMIT 1",(time()-1800,)).fetchone()
-
-
-def close_host(pid, hwnd):
-    user=C.WinDLL('user32',use_last_error=True)
-    user.GetWindowThreadProcessId.argtypes=[W.HWND,C.POINTER(W.DWORD)]
-    user.PostMessageW.argtypes=[W.HWND,W.UINT,W.WPARAM,W.LPARAM]
-    owner=W.DWORD()
-    if not user.GetWindowThreadProcessId(hwnd,C.byref(owner)) or owner.value!=pid:
-        return False
-    return bool(user.PostMessageW(hwnd,0x10,0,0))
-
-
-def wait_for_exit(pid, report, cancel, hwnd=None, guard=None):
+def wait_for_exit(pid, report, cancel):
     try:
         handle = _winapi.OpenProcess(0x100000, False, pid)
     except OSError as exc:
         if exc.winerror == 87:
-            return True
+            return not cancel.exists()
         raise
     try:
-        report({'state': 'waiting-for-idle' if hwnd else 'waiting-for-normal-exit', 'previousPid': pid})
-        deadline = monotonic() + 600
-        quiet_since=None
-        while not cancel.exists() and monotonic() < deadline:
-            if _winapi.WaitForSingleObject(handle, 400) == 0:
-                return True
-            if hwnd:
-                try:idle=desktop_idle(Path.home()/'.codex',guard)
-                except (OSError,sqlite3.Error):idle=False
-                quiet_since=(quiet_since or monotonic()) if idle else None
-                if quiet_since and monotonic()-quiet_since>=3:
-                    if not close_host(pid,hwnd):return False
-                    report({'state':'closing-normally','previousPid':pid})
-                    deadline=monotonic()+20
-                    hwnd=None
+        report({'state': 'waiting-for-normal-exit', 'previousPid': pid})
+        while not cancel.exists():
+            if _winapi.WaitForSingleObject(handle, 1000) == 0:
+                return not cancel.exists()
+            report({'state': 'waiting-for-normal-exit', 'previousPid': pid})
         return False
     finally:
         _winapi.CloseHandle(handle)
@@ -160,7 +127,13 @@ def attach(proc, dev, js, root, bridge, legacy, report, *, managed=False):
     next_lease=0
     try:
         while proc.poll() is None and not (root / 'stop').exists():
-            targets = dev.call('Target.getTargets', {'filter': [{}]})['targetInfos']
+            try:
+                targets = dev.call('Target.getTargets', {'filter': [{}]})['targetInfos']
+            except Empty:
+                # A busy renderer is not a disconnected pipe. Keep the DOM and
+                # retry with a bounded pause instead of disposing the widget.
+                sleep(1)
+                continue
             known = {t['targetId'] for t in targets if t['type'] == 'page'
                      and t['url'].split('#', 1)[0].split('?', 1)[0] == 'app://-/index.html'}
             for stale in sessions.keys() - known:
@@ -217,7 +190,17 @@ def attach(proc, dev, js, root, bridge, legacy, report, *, managed=False):
                         record.pop('summary', None)
                     rows.append({**status, 'hasExactSession': bool(identity), 'cardOpen': bool(request)})
                 except RuntimeError:
-                    # Navigation can discard a renderer between two requests.
+                    # A discarded CDP session must be reattached. Retaining its
+                    # ID forever makes a navigation failure permanent.
+                    stale = sessions.pop(target, None)
+                    if stale:
+                        try:
+                            dev.call('Target.detachFromTarget', {'sessionId': stale['sid']})
+                        except (RuntimeError, Empty):
+                            pass
+                    continue
+                except Empty:
+                    # A busy renderer still owns a valid session.
                     continue
             mounted = any(row['mounted'] for row in rows)
             if (mounted or (not enabled and rows)) and not attached:
@@ -230,13 +213,15 @@ def attach(proc, dev, js, root, bridge, legacy, report, *, managed=False):
                 (root/'lease.json').unlink(missing_ok=True)
                 next_lease = 0
             exact = exact or any(row['hasExactSession'] for row in rows)
-            report(dict(state='active' if attached else 'connecting', pid=proc.pid, transport='pipe', enabled=enabled,
+            report(dict(state=('active' if mounted else 'disabled' if not enabled else 'waiting-for-composer' if rows else 'connecting'), pid=proc.pid, transport='pipe', enabled=enabled,
                         hasSeenExactSession=exact, renderers=rows))
-            if not attached and monotonic() >= launch_deadline:
+            if not managed and not attached and monotonic() >= launch_deadline:
                 return 'not-mounted'
-            sleep(.08 if any(row['cardOpen'] for row in rows) else .17)
-        return 'stopped' if (root / 'stop').exists() else 'closed'
-    except (BrokenPipeError, EOFError, Empty):
+            sleep(1 if not mounted else .08 if any(row['cardOpen'] for row in rows) else .17)
+        if (root / 'stop').exists():
+            return 'stopped'
+        return 'closed' if attached else 'client-exited-before-mount'
+    except (BrokenPipeError, EOFError):
         return 'disconnected'
     finally:
         if managed:(root/'lease.json').unlink(missing_ok=True)
@@ -270,11 +255,13 @@ def connect(exe, root, bridge, legacy, report, *, managed=False):
     finally:
         _winapi.CloseHandle(child_in)
         _winapi.CloseHandle(child_out)
-    with (open(msvcrt.open_osfhandle(host_in, os.O_RDONLY | os.O_BINARY), 'rb', buffering=0) as reader,
-          open(msvcrt.open_osfhandle(host_out, os.O_WRONLY | os.O_BINARY), 'wb', buffering=0) as writer):
+    reader = open(msvcrt.open_osfhandle(host_in, os.O_RDONLY | os.O_BINARY), 'rb', buffering=0)
+    with open(msvcrt.open_osfhandle(host_out, os.O_WRONLY | os.O_BINARY), 'wb', buffering=0) as writer:
         bridge.appearance()
         if (not managed or bridge.enabled()) and proc.poll() is None:
             bridge.prime_recent()
+        # The reader thread owns and closes its handle. Closing it here while
+        # Windows is blocked in read() prevents the launcher from exiting.
         return attach(proc, DevTools(reader, writer), js, root, bridge, legacy, report, managed=managed)
 
 
@@ -303,20 +290,23 @@ def main():
             return
         if not args.exe or not args.exe.is_file() or args.exe.name.lower() != 'chatgpt.exe' or (not args.managed and not args.wait_pid):
             parser.error('Specify the installed Codex executable and verified main Codex PID')
-        if args.handover_hwnd and not (args.managed and args.wait_pid and args.guard_thread):
-            parser.error('Automatic handover requires the verified desktop window and current thread')
+        if args.handover_hwnd and not (args.managed and args.wait_pid):
+            parser.error('Automatic handover requires the verified desktop window and main process')
         if (root / 'stop').exists():
             parser.error('Remove the stop marker before running validation')
         previous = None
+        last_report = 0
         stage = 'checking-assets'
 
         def report(value):
-            nonlocal previous
-            if value != previous:
-                atomic_json(root / 'status.json', value)
+            nonlocal previous, last_report
+            now = monotonic()
+            if value != previous or now - last_report >= 2:
+                atomic_json(root / 'status.json', {**value, 'launcherPid': os.getpid(), 'updatedAt': time()})
                 if not args.managed and (previous is None or value['state'] != previous['state']):
                     print('Composer validation: ' + value['state'], flush=True)
                 previous = value
+                last_report = now
 
         try:
             source()  # Check from this launcher before telling the user to exit.
@@ -324,7 +314,7 @@ def main():
                 report({'state': 'ready', 'stage': stage})
                 return
             stage = 'waiting-for-exit'
-            if args.wait_pid and not wait_for_exit(args.wait_pid, report, root / 'stop', args.handover_hwnd, args.guard_thread):
+            if args.wait_pid and not wait_for_exit(args.wait_pid, report, root / 'stop'):
                 report({'state': 'cancelled'})
                 return
             stage = 'preparing-bridge'
@@ -332,12 +322,18 @@ def main():
             stage = 'starting-client'
             report({'state': connect(args.exe.resolve(), root, bridge, legacy, report, managed=args.managed)})
         except RendererAssetUnavailable as exc:
-            report({'state': 'blocked', 'stage': stage, 'asset': exc.asset, 'reason': exc.reason})
+            # connect() reads the assets again after a possibly long wait for
+            # normal exit. The supervisor retries both reads on this status.
+            report({'state': 'blocked', 'stage': 'checking-assets', 'asset': exc.asset, 'reason': exc.reason,
+                    'launcherPid': os.getpid()})
             raise SystemExit(2) from None
         except Exception as exc:
             frames = [{'file': Path(frame.filename).name, 'function': frame.name, 'line': frame.lineno}
                       for frame in traceback.extract_tb(exc.__traceback__)[-6:]]
-            report({'state': 'error', 'stage': stage, 'type': type(exc).__name__, 'frames': frames})
+            error = {'state': 'error', 'stage': stage, 'type': type(exc).__name__, 'frames': frames}
+            if isinstance(exc, OSError):
+                error.update(errno=exc.errno, winerror=getattr(exc, 'winerror', None))
+            report(error)
             raise
         finally:
             legacy.restore()

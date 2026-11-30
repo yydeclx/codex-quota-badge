@@ -59,21 +59,22 @@ def turn_timing(session, turn, logs, live=None):
         speed = last.get('decodeTokPerSecond')
         timing = {'speed': f'{speed:.0f} tok/s' if nonnegative(speed) and speed else '—',
                   'first': seconds(last.get('firstOutputMs')), 'duration': seconds(last.get('durationMs')),
-                  'start': last['timestamp'], **measured_timing(last, speed)}
+                  'start': last['timestamp'], 'historical': active, **measured_timing(last, speed)}
         first, last_output = last.get('firstOutputMs'), last.get('lastOutputMs')
         if nonnegative(first) and nonnegative(last_output) and last_output >= first:
             timing['stream'] = seconds(last_output - first)
-    if active and live:
+    if active and live and not live.get('stale'):
         details = {**live, **{field: [row for row in live.get(field, ()) if matches(row, 'startedAt')]
                             for field in ('requests', 'finishedRequests')}}
         progress = request_metrics(details)
-        if progress and progress['request']['startedAt'] >= timing.get('start', 0):
+        if progress and (not progress.get('finished') or progress['request']['startedAt'] >= timing.get('start', 0)):
             row = progress['request']
             speed = progress['output']
-            if not row.get('estimated', True) and speed.startswith('约 '):
-                speed = speed[2:]
+            if not is_speed(speed) or row.get('estimated') is True:
+                speed = '—'
             timing = {'speed': speed, 'first': progress['first'], 'duration': seconds(row.get('durationMs')),
-                      'start': row['startedAt'], **measured_timing(row)}
+                      'start': row['startedAt'], 'historical': bool(progress.get('finished')),
+                      **measured_timing(row)}
             first = row.get('firstOutputMs')
             last_output = row.get('lastOutputMs')
             if nonnegative(first) and nonnegative(last_output) and last_output >= first:
@@ -82,16 +83,29 @@ def turn_timing(session, turn, logs, live=None):
 
 
 def is_speed(value):
-    return isinstance(value, str) and re.fullmatch(r'(?:约 )?[0-9]+ tok/s', value) is not None
+    return isinstance(value, str) and re.fullmatch(r'[0-9]+(?:\.[0-9]+)? tok/s', value) is not None
 
 
-def last_completed_speed(session, logs):
-    # Local request logs may include aborted requests, tool handoffs and other chats.
+def last_completed_speed(session, logs, *, before=None, live=None):
+    def eligible(row, stamp):
+        return (conversation_matches(row.get('conversationId'), session) and nonnegative(stamp)
+                and (before is None or stamp < before))
+
     latest = max((row for row in logs if row.get('outcome') == 'completed'
-                  and conversation_matches(row.get('conversationId'), session)
-                  and nonnegative(row.get('timestamp')) and nonnegative(row.get('decodeTokPerSecond'))
-                  and row['decodeTokPerSecond'] > 0), key=lambda row: row['timestamp'], default=None)
-    return f"{latest['decodeTokPerSecond']:.0f} tok/s" if latest else '—'
+                  and eligible(row, row.get('timestamp')) and nonnegative(row.get('decodeTokPerSecond'))
+                  and row['decodeTokPerSecond'] > 0), key=lambda row: row['timestamp'], default={})
+    stamp = latest.get('timestamp', -1)
+    speed = f"{latest['decodeTokPerSecond']:.0f} tok/s" if latest else '—'
+    # A successful terminal notification may precede its durable request log.
+    if live and not live.get('stale'):
+        for row in live.get('finishedRequests', ()):
+            started = row.get('startedAt')
+            if row.get('terminalStatus') != 'completed' or not eligible(row, started) or started <= stamp:
+                continue
+            sample = request_metrics({**live, 'requests': (), 'finishedRequests': [row]})
+            if sample and is_speed(sample['output']):
+                speed, stamp = sample['output'], started
+    return speed
 
 
 def input_line(usage):
@@ -119,7 +133,7 @@ def summary_metrics(latest, total, turn, timing, window, used, previous_speed='�
     round_summary = f"输出 {tokens(round_usage.get('output_tokens'))}"
     if request_count is not None:
         round_summary = f'{request_count} 次调用 · {round_summary}'
-    speed = timing.get('speed')
+    speed = None if timing.get('historical') else timing.get('speed')
     use_previous = not is_speed(speed) and is_speed(previous_speed)
     return {
         'speed': previous_speed if use_previous else speed if is_speed(speed) else '—',
@@ -132,7 +146,7 @@ def summary_metrics(latest, total, turn, timing, window, used, previous_speed='�
         'cache_ratio': cache_ratio or 0, 'uncached_ratio': 1 - cache_ratio if cache_ratio is not None else 0,
         'reasoning_ratio': reasoning_ratio or 0, 'other_output_ratio': 1 - reasoning_ratio if reasoning_ratio is not None else 0,
         'detail': {
-            'speed_value': timing.get('speed_value'),
+            'speed_value': timing.get('speed_value') if is_speed(speed) else None,
             'duration_ms': timing.get('duration_ms'), 'first_ms': timing.get('first_ms'),
             'stream_ms': timing.get('stream_ms'),
             'used': used, 'window': window,
@@ -213,7 +227,13 @@ def format_view(catalog, snapshot, requested, telemetry, activity):
     if turn_state in ('active', 'completed'):
         view['turn_state'] = turn_state
     current_timing = timing.get(turn.get('id'), {})
-    previous_speed = last_completed_speed(session, logs)
+    cutoff = turn.get('completed_at')
+    if turn_state == 'active' and not current_timing.get('historical'):
+        cutoff = current_timing.get('start')
+    previous_speed = last_completed_speed(session, logs, before=cutoff, live=live)
+    # A native Stop button can precede the next rollout update. Give the widget
+    # the last confirmed success even when the old completed turn is still visible.
+    view['summary_speed'] = previous_speed
     if snapshot.get('latest') or snapshot.get('total') or current_timing or is_speed(previous_speed):
         view['metrics'] = summary_metrics(snapshot.get('latest') or {}, snapshot.get('total') or {}, turn, current_timing,
                                           snapshot.get('context_window'), snapshot.get('context_used'), previous_speed)

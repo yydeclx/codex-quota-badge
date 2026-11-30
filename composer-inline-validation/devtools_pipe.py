@@ -22,6 +22,7 @@ class DevTools:
                         self.responses.put(response)
         finally:
             self.responses.put(None)
+            reader.close()
 
     def call(self, method, params=None, session=None):
         self.sequence += 1

@@ -7,16 +7,11 @@ import re
 import threading
 import time
 from sidebar_activity import read_local
-from live_metrics import nonnegative
+from live_metrics import nonnegative, reported_rate, provider_name
 
 TIMELINE='/api/usage/timeline?hours=168&bucketMinutes=60&metric=total&aggregation=sum&grouping=model'
 MAX_TAIL_BYTES=2*1024*1024
 MAX_PROVIDERS=128
-
-def provider_name(name):
-    name=re.sub(r'-p[0-9a-f]{6}$','',name)
-    if name in ('openai-main','chatgpt-main','openai-multi-main'):name=name[:-5]
-    return 'openai' if name in ('chatgpt','openai-multi') else name
 
 def outcome(row):
     status=row.get('status',0);terminal=row.get('terminalStatus');close=row.get('closeReason')
@@ -162,7 +157,7 @@ class Telemetry:
                         row['conversationId']=conversation
                     request_id=entry.get('requestId')
                     if isinstance(request_id,str) and re.fullmatch(r'[\w-]{1,100}',request_id):row['requestId']=request_id
-                    for key in ('firstOutputMs','decodeTokPerSecond','genStartMs','lastOutputMs'):
+                    for key in ('firstOutputMs','genStartMs','lastOutputMs'):
                         value=entry.get(key)
                         if nonnegative(value) and value<1e9:row[key]=value
                     # Strict allowlist: never retain prompts, headers, errors or protocol traces.
@@ -174,10 +169,8 @@ class Telemetry:
                     row['retries']=max(0,sum(max(0,int(a.get('sendCount',1))) for a in attempts if isinstance(a,dict))-1)
                     usage=entry.get('usage') or {}
                     if not isinstance(usage,dict):continue
-                    first=row.get('firstOutputMs');output=usage.get('outputTokens',0)
-                    begin=row.get('genStartMs',first);end=row.get('lastOutputMs',row['durationMs'])
-                    if begin is not None and end-begin>=1000 and nonnegative(output) and output>0 and entry.get('usageStatus')!='unsupported':
-                        row['decodeTokPerSecond']=output*1000/(end-begin)
+                    speed=reported_rate(entry,usage,row.get('lastOutputMs'),row['durationMs'])
+                    if speed is not None:row['decodeTokPerSecond']=speed
                     values=rows.pop(provider,[]);values.append(row)
                     rows[provider]=sorted(values,key=lambda r:r['timestamp'])[-32:]
                     if len(rows)>MAX_PROVIDERS:rows.pop(next(iter(rows)))
@@ -216,12 +209,12 @@ def speed_description(row):
     if not row:return ''
     parts=[]
     if row.get('firstOutputMs') is not None:parts.append(f"首字 {row['firstOutputMs']/1000:.1f}s")
-    if row.get('decodeTokPerSecond',0)>0:parts.append(f"输出约 {row['decodeTokPerSecond']:.0f} tok/s")
+    if row.get('decodeTokPerSecond',0)>0:parts.append(f"输出 {row['decodeTokPerSecond']:.0f} tok/s")
     return ' · '.join(parts)
 
 def previous_speed_description(row):
     if not row or row.get('decodeTokPerSecond',0)<=0:return '—'
-    return f"约 {row['decodeTokPerSecond']:.0f} tok/s"
+    return f"{row['decodeTokPerSecond']:.0f} tok/s"
 
 def recent_description(row):
     if not row:return '最近请求 · 暂无记录'

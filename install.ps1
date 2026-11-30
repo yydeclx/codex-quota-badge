@@ -15,6 +15,7 @@ if (-not $hasPillow) {
     & $python.Source -m pip install --user Pillow
     if ($LASTEXITCODE -ne 0) { throw 'Pillow 安装失败。请手动运行: python -m pip install --user Pillow' }
 }
+& (Join-Path $PSScriptRoot 'composer-inline-validation/install-codex-entry.ps1')
 Write-Output '依赖检查通过。'
 Write-Output '启动侧栏: .\start.ps1'
 Write-Output '打开管理页: .\manage.ps1'

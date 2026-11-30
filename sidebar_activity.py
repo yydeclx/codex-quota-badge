@@ -1,7 +1,7 @@
 """Bounded, nonblocking reads of the local proxy's Responses request lifecycle."""
 import base64, hashlib, hmac, http.client, json, os, re, secrets, tempfile, threading, time
 from pathlib import Path
-from live_metrics import nonnegative
+from live_metrics import nonnegative, provider_matches
 ACTIVITY_PATH='/api/system/provider-activity'
 LOGS_PATH='/api/logs?limit=50'
 MAX_SAMPLE_AGE=3
@@ -166,10 +166,15 @@ class ProviderActivity:
             finally:
                 # Keep one worker until persistence and cleanup are complete.
                 with self.lock:self.busy=False
+    def _provider_summary(self,provider):
+        rows=[row for name,row in self.snapshot['providers'].items() if provider_matches(name,provider)]
+        if not rows:return None
+        stamps=[row.get('lastOutputAt') for row in rows if nonnegative(row.get('lastOutputAt'))]
+        return {'active':sum(row['active'] for row in rows),'lastOutputAt':max(stamps,default=None)}
     def count(self,provider):
         with self.lock:
             if self.snapshot is None or not self.snapshot['supportsLive'] or self.clock()-self.received>MAX_SAMPLE_AGE:return None
-            return self.snapshot['providers'].get(provider,{}).get('active')
+            return (self._provider_summary(provider) or {}).get('active')
     def active(self,provider):return (self.count(provider) or 0)>0
     def health(self):
         with self.lock:
@@ -181,7 +186,7 @@ class ProviderActivity:
         with self.lock:
             elapsed=max(0,self.clock()-self.received)
             if self.snapshot is None or not self.snapshot['supportsLive'] or elapsed>MAX_SAMPLE_AGE:return 'unknown'
-            row=self.snapshot['providers'].get(provider)
+            row=self._provider_summary(provider)
             if row is None:return 'unknown'
             if not row['active']:return 'idle'
             stamp=row.get('lastOutputAt')
@@ -195,8 +200,8 @@ class ProviderActivity:
             age=max(0,self.clock()-self.received)
             fresh=self.snapshot is not None and age<=MAX_SAMPLE_AGE
             live=fresh and self.snapshot['supportsLive']
-            rows=[dict(r) for r in self.snapshot['requests'] if provider is None or r.get('provider')==provider] if live else []
-            finished=[dict(r) for r in self.snapshot['finishedRequests'] if provider is None or r.get('provider')==provider] if live else []
+            rows=[dict(r) for r in self.snapshot['requests'] if provider is None or provider_matches(r.get('provider'),provider)] if live else []
+            finished=[dict(r) for r in self.snapshot['finishedRequests'] if provider is None or provider_matches(r.get('provider'),provider)] if live else []
             return {'requests':rows,'finishedRequests':finished,'events':[dict(r) for r in self.events],
                     'available':fresh,'supportsLive':bool(live),'stale':bool(fresh and self.error),
                     'detailed':live and self.snapshot.get('schemaVersion')==3,

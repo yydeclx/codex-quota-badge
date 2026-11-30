@@ -8,13 +8,13 @@ import queue
 import threading
 import time
 from native_badge import Badge, rgb, write_runtime_json
-from sidebar_data import CONFIG, load_config, save_config, fetch_usage, item_usage, compact_tokens, sync_provider_items
+from sidebar_data import CONFIG, load_config, save_config, fetch_usage, item_usage, compact_tokens, sync_provider_items, composer_enabled
 from tooltip_card import LayeredSurface, render_usage_card, upload
 from composer_usage import ANCHOR_READY, ANCHOR_WAKE_TIMER, FADE_TIME, POPUP_TRAVEL, animations_enabled, ease
 
 from version import PLUGIN_VERSION
 
-TOOLTIP_OPEN_TIMER = 4  # controller window only
+TOOLTIP_MOTION_TIMER = 4  # controller window only
 
 def breathing_level(now):
     """Return a restrained, smooth activity alpha for the running dot."""
@@ -39,6 +39,8 @@ class SidebarPlugin(Badge):
         self.activity=ProviderActivity(history_path=None if test_host else CONFIG.with_name('connection-history.json'),enabled=self.config.get('realtimeMetricsEnabled',True))
         from sidebar_telemetry import Telemetry
         self.telemetry=Telemetry()
+        from gateway_patch import PatchMaintenance
+        self.gateway_patch=PatchMaintenance()
         from sidebar_modules import Modules,AccountQuotaHistory
         self.modules=Modules();self.quota_history=AccountQuotaHistory();self.next_snapshot=0
         self.quota_generation=0
@@ -79,8 +81,9 @@ class SidebarPlugin(Badge):
         return [i for i in self.config['items'] if i['type']!='session_usage' and i.get('enabled',True) and i['id'] not in self.compact_rows.hidden]
 
     def composer_usage_enabled(self):
-        from sidebar_data import composer_enabled
-        return composer_enabled(self.config) and not self.inline_composer_owns_target()
+        # A child HWND still paints over the page; it is not a composer DOM slot.
+        # Never substitute that surface when the inline bridge is unavailable.
+        return False
 
     def inline_composer_owns_target(self):
         if not getattr(self,'target',None) or getattr(self,'test_host',None):return False
@@ -412,6 +415,10 @@ class SidebarPlugin(Badge):
         self.set_hover_tile(item)
         if getattr(self,'menu_active',False):return
         self.refresh_visible_metrics(now)
+        leaving=getattr(self,'tooltip_motion',None)
+        if leaving and not leaving[2] and item is not None and item==leaving[5]:
+            self.hover_item=item;self.hover_departed=None
+            self.open_tooltip()
         if self.tooltip_active and self.tooltip:
             cursor,tip=W.POINT(),W.RECT()
             self.win.u.GetCursorPos(C.byref(cursor));self.win.u.GetWindowRect(self.tooltip,C.byref(tip))
@@ -472,60 +479,107 @@ class SidebarPlugin(Badge):
         self.open_tooltip();self.hover_since=time.monotonic()
 
     def create_tooltip(self):
-        self.stop_tooltip_opening()
+        self.stop_tooltip_motion()
         super().create_tooltip()
 
     def track_hover(self,inside,now=None):
-        if not inside:self.stop_tooltip_opening()
-        super().track_hover(inside,now)
+        if inside:
+            super().track_hover(True,now)
+            return
+        self.hover_since=None
+        if not self.tooltip_active:return
+        if (not self.tooltip or not getattr(self,'controller',None) or self.closing
+                or not self.target or self.win.u.IsIconic(self.target) or not animations_enabled(self.win)):
+            self.hide_tooltip()
+            return
+        self.tooltip_active=False
+        tip=W.RECT()
+        if not self.win.u.GetWindowRect(self.tooltip,C.byref(tip)):
+            self.hide_tooltip()
+            return
+        self.start_tooltip_motion(getattr(self,'tooltip_alpha',1.),0.,(tip.left,tip.top))
 
     def open_tooltip(self):
         if self.tooltip_active:
             self.update_tooltip(force=True)
             return
+        previous=getattr(self,'tooltip_motion',None)
+        resume=previous and not previous[2] and previous[5]==self.hover_item
+        initial=self.tooltip_alpha if resume else 0.
+        position=previous[3] if resume else None
+        if previous:
+            if not resume:self.hide_tooltip()
+            else:self.stop_tooltip_motion()
         if not getattr(self,'controller',None) or not animations_enabled(self.win):
             super().open_tooltip()
+            self.tooltip_alpha=1.
             return
-        self.update_tooltip(force=True)
+        # Render a new card while hidden; on reversal reuse the already
+        # presented image so a full-opacity frame never interrupts the fade.
+        if not resume:self.update_tooltip(force=True)
+        self.tooltip_active=True
+        self.start_tooltip_motion(initial,1.,position)
+        self.win.u.ShowWindow(self.tooltip,4)
+
+    def start_tooltip_motion(self,initial,target,position):
+        self.stop_tooltip_motion()
         try:
             surface=LayeredSurface(self.win,self.tooltip_surface)
-            self.tooltip_opening=(time.monotonic(),surface)
-            self.paint_tooltip_opening(progress=0)
-            self.win.u.ShowWindow(self.tooltip,4)
-            self.tooltip_active=True
-            if not self.win.u.SetTimer(self.controller,TOOLTIP_OPEN_TIMER,15,None):
-                self.paint_tooltip_opening(progress=1)
+            self.tooltip_motion=(time.monotonic(),initial,target,position,surface,self.hover_item)
+            self.paint_tooltip_motion(progress=0)
+            if self.tooltip_motion and not self.win.u.SetTimer(self.controller,TOOLTIP_MOTION_TIMER,15,None):
+                self.paint_tooltip_motion(progress=1)
         except Exception:
-            self.stop_tooltip_opening()
-            super().open_tooltip()
+            self.stop_tooltip_motion()
+            if not target:self.hide_tooltip()
+            else:
+                upload(self.win,self.tooltip,self.tooltip_surface)
+                self.tooltip_alpha=1.
+                self.position_tooltip()
 
-    def stop_tooltip_opening(self):
-        opening=getattr(self,'tooltip_opening',None)
-        if not opening:return
-        self.tooltip_opening=None
-        self.win.u.KillTimer(self.controller,TOOLTIP_OPEN_TIMER)
-        opening[1].close()
+    def stop_tooltip_motion(self):
+        motion=getattr(self,'tooltip_motion',None)
+        if not motion:return
+        self.tooltip_motion=None
+        self.win.u.KillTimer(self.controller,TOOLTIP_MOTION_TIMER)
+        motion[4].close()
 
-    def paint_tooltip_opening(self,progress=None):
-        opening=getattr(self,'tooltip_opening',None)
-        if not opening:return
-        start,surface=opening
-        if progress is None:progress=min(1.,(time.monotonic()-start)/FADE_TIME)
-        alpha=ease(progress)
-        x,y=self.tooltip_anchor((surface.size.cx,surface.size.cy))
-        slide=round((1-alpha)*POPUP_TRAVEL*self.scale)
-        surface.present(self.tooltip,round(255*alpha),(x-slide,y))
-        if progress>=1:self.stop_tooltip_opening()
+    def hide_tooltip(self):
+        self.stop_tooltip_motion()
+        if self.tooltip:self.win.u.ShowWindow(self.tooltip,0)
+        self.tooltip_active=False
+        self.tooltip_alpha=0.
+
+    def paint_tooltip_motion(self,progress=None):
+        motion=getattr(self,'tooltip_motion',None)
+        if not motion:return
+        start,initial,target,position,surface,_=motion
+        duration=FADE_TIME*abs(target-initial)
+        if progress is None:progress=min(1.,(time.monotonic()-start)/duration) if duration else 1.
+        if not target and (progress>=1 or not initial):
+            self.hide_tooltip()
+            return
+        amount=ease(progress)
+        alpha=initial+(target-initial)*amount
+        if target:
+            x,y=self.tooltip_anchor((surface.size.cx,surface.size.cy))
+            left,top=position or (x-round(POPUP_TRAVEL*self.scale),y)
+            position=(round(left+(x-left)*amount),round(top+(y-top)*amount))
+        surface.present(self.tooltip,round(255*alpha),position)
+        self.tooltip_alpha=alpha
+        if progress>=1:self.stop_tooltip_motion()
 
     def present_tooltip(self):
-        opening=getattr(self,'tooltip_opening',None)
-        if opening:
+        motion=getattr(self,'tooltip_motion',None)
+        if motion:
+            if not motion[2]:return  # Keep the last visible image intact while leaving.
             surface=LayeredSurface(self.win,self.tooltip_surface)
-            self.tooltip_opening=(opening[0],surface)
-            opening[1].close()
-            self.paint_tooltip_opening()
+            self.tooltip_motion=(*motion[:4],surface,motion[5])
+            motion[4].close()
+            self.paint_tooltip_motion()
         else:
             upload(self.win,self.tooltip,self.tooltip_surface)
+            self.tooltip_alpha=1.
             if self.tooltip_active:self.position_tooltip()
 
     def update_tooltip(self,force=False):
@@ -542,7 +596,7 @@ class SidebarPlugin(Badge):
             plan_type=self.data.get('planType') if valid else None
             if not (isinstance(five_hour,dict) and five_hour.get('resetsAt',0)>time.time()):five_hour=None
             reset_signal=self.reset_signals.view()
-            reset_signal={**reset_signal,'quotaAccountLabel':'副账号' if self.config.get('quotaAccount')=='secondary' else '主账号'}
+            reset_signal={**reset_signal,'quotaAccountLabel':'号池账号' if self.config.get('quotaAccount')=='secondary' else '主账号'}
             age=reset_signal.get('syncAgeSeconds')
             if isinstance(age,(int,float)):
                 reset_signal={**reset_signal,'syncAgeSeconds':min(3600,max(0,int(age//60)*60))}
@@ -602,28 +656,33 @@ class SidebarPlugin(Badge):
         previous=telemetry.get('previous')
         recent_row=telemetry['latest']
         samples=telemetry.get('samples',telemetry.get('recent',[]))
-        if live:
-            activity_status=live['state'];live_first=live['first'];live_output=live['output']
-            previous=next((r for r in reversed(samples)
-                           if r.get('outcome')=='completed' and r.get('decodeTokPerSecond',0)>0
-                           and r.get('timestamp',0)<live['request']['startedAt']),None)
-        elif activity_status:
-            # Stock OpenCodex may only expose completed request logs. A turn
-            # can still be running tools after such a request has ended.
-            sample=running_sample(item['provider'],telemetry,self.modules.view())
-            if sample:
-                recent_row=sample
-                from sidebar_telemetry import previous_speed_description
-                first=sample.get('firstOutputMs')
-                live_first=f'{first/1000:.1f}s' if first is not None else '未提供'
-                live_output=previous_speed_description(sample)
-                previous=next((r for r in reversed(samples)
-                               if r.get('outcome')=='completed' and r.get('decodeTokPerSecond',0)>0
-                               and r.get('timestamp',0)<sample['timestamp']),None)
-                notes.append('本次模型请求已结束，展示最终统计' if activity_details.get('supportsLive') else '展示本轮最近请求；流中速度未提供')
+        from sidebar_telemetry import previous_speed_description
+        previous_output=False
+        if live or activity_status:
+            before=None
+            if live:
+                activity_status=live['state'];live_first=live['first'];live_output=live['output']
+                before=live['request']['startedAt']
             else:
-                live_output='未提供'
-        key=(item['id'],str(row),str(week),str(month),str(telemetry),str(previous),tuple(notes),activity_status,live_first,live_output,running,completed,self.scale,getattr(self,'hover_focus',None),str(self.modules.view().get('tasks',{})))
+                sample=running_sample(item['provider'],telemetry,self.modules.view())
+                if sample:
+                    recent_row=sample
+                    first=sample.get('firstOutputMs')
+                    live_first=f'{first/1000:.1f}s' if first is not None else '未提供'
+            history=[r for r in reversed(samples) if r.get('outcome')=='completed'
+                     and r.get('decodeTokPerSecond',0)>0
+                     and (before is None or r['timestamp']+r['durationMs']<=before and r['timestamp']<before)]
+            previous=next(iter(history),None)
+            if not live_output or not live_output.endswith(' tok/s'):
+                live_output=previous_speed_description(previous)
+                previous_output=previous is not None
+                previous=history[1] if len(history)>1 else None
+        elif recent_row and not recent_row.get('decodeTokPerSecond') and previous:
+            live_output=previous_speed_description(previous)
+            previous_output=True
+            previous=next((r for r in reversed(samples) if r['timestamp']<previous['timestamp']
+                           and r.get('outcome')=='completed' and r.get('decodeTokPerSecond',0)>0),None)
+        key=(item['id'],str(row),str(week),str(month),str(telemetry),str(previous),tuple(notes),activity_status,live_first,live_output,previous_output,running,completed,self.scale,getattr(self,'hover_focus',None),str(self.modules.view().get('tasks',{})))
         if telemetry['trend']:
             width=getattr(self,'chart_width',240)
             top=(130 if row else 90)+8;step=(width-36)/7
@@ -631,7 +690,7 @@ class SidebarPlugin(Badge):
         self.hover_actions.extend(getattr(self,'token_links',[]) if getattr(self,'token_link_item',None)==item['id'] else [])
         if key!=self.last_tooltip_text:
             from sidebar_telemetry import recent_description,speed_description,previous_speed_description
-            self.tooltip_surface=render_usage_card(self.scale,item['label'],row,month,notes,week=week,trend=telemetry['trend'],recent=recent_description(recent_row),speed=speed_description(recent_row),previous_speed=previous_speed_description(previous),activity_status=activity_status,live_first=live_first,live_output=live_output,hover_day=getattr(self,'hover_focus',None))
+            self.tooltip_surface=render_usage_card(self.scale,item['label'],row,month,notes,week=week,trend=telemetry['trend'],recent=recent_description(recent_row),speed=speed_description(recent_row),previous_speed=previous_speed_description(previous),activity_status=activity_status,live_first=live_first,live_output=live_output,previous_output=previous_output,hover_day=getattr(self,'hover_focus',None))
             if telemetry['trend']:
                 width=self.tooltip_surface.width/self.scale;self.chart_width=width;step=(width-36)/7
                 self.hover_actions=[((18+i*step,top,18+(i+1)*step,top+73),('day',i)) for i in range(7)]
@@ -717,6 +776,38 @@ class SidebarPlugin(Badge):
         super().accept_quota(data)
         return True
 
+    def clear_quota_selection(self):
+        self.quota_generation += 1
+        self.data=None;self.error=False;self.refresh_failures=0;self.next_refresh=0
+        self.last_quota_remaining=None;self.pending_settlement=None;self.last_complete_sample=0
+        self.quota_history.select(None)
+        if isinstance(self.reset_signals.data,dict):
+            self.reset_signals.data.pop('accountConfirmation',None)
+            self.reset_signals.data.pop('accountCandidate',None)
+        self.last_tooltip_text=None
+
+    def check_pool_selection(self):
+        if self.config.get('quotaAccount') != 'secondary':
+            return
+        now=time.monotonic()
+        if now < getattr(self,'next_pool_check',0):
+            return
+        self.next_pool_check=now+5
+        from pathlib import Path
+        from quota_badge import selected_pool_account
+        root=Path(os.environ.get('OPENCODEX_HOME') or Path.home()/'.opencodex')
+        try:
+            stamp=(root/'config.json').stat().st_mtime_ns
+            if stamp==getattr(self,'pool_selection_stamp',None):
+                return
+            member=selected_pool_account(root)['id']
+        except (OSError,ValueError):
+            stamp=member=None
+        self.pool_selection_stamp=stamp
+        if member != getattr(self,'pool_member',None):
+            self.pool_member=member
+            self.clear_quota_selection()
+
     def reload_config(self):
         stamp=CONFIG.stat().st_mtime_ns
         if stamp==self.config_stamp:return
@@ -728,13 +819,8 @@ class SidebarPlugin(Badge):
         account_changed=candidate.get('quotaAccount','main')!=self.config.get('quotaAccount','main')
         self.config=candidate;self.config_stamp=stamp;self.config_error=None
         if account_changed:
-            self.quota_generation=getattr(self,'quota_generation',0)+1
-            self.data=None;self.error=False;self.refresh_failures=0;self.next_refresh=0
-            self.last_quota_remaining=None;self.pending_settlement=None;self.last_complete_sample=0
-            self.quota_history.select(None)
-            if isinstance(self.reset_signals.data,dict):
-                self.reset_signals.data.pop('accountConfirmation',None)
-                self.reset_signals.data.pop('accountCandidate',None)
+            self.pool_selection_stamp=None
+            self.clear_quota_selection()
         self.hover_tile=None
         self.activity.set_enabled(self.config.get('realtimeMetricsEnabled',True))
         self.hover_item=None;self.last_tooltip_text=None;self.geometry=None
@@ -766,8 +852,10 @@ class SidebarPlugin(Badge):
         elif event in (0x8001,0x8002,0x8003,0x800B) and hwnd==self.target and obj==0 and child==0:
             self.schedule_composer_refresh()
         elif event in (0x8001,0x8002,0x8003,0x8004,0x8005,0x8006,0x8007,0x8008,0x8009,0x800B):
+            if event==0x8004 and hwnd==self.target and obj==0 and child==0:return
             composer=getattr(self,'composer_usage',None)
             if (composer and self.target and hwnd and not self.test_host and self.composer_usage_enabled()
+                    and hwnd not in (self.hwnd,composer.window,composer.popup)
                     and self.win.u.GetAncestor(hwnd,2)==self.target and self.composer_foreground()):
                 composer.navigation_hint()
                 self.arm_composer_wake(composer)
@@ -791,8 +879,8 @@ class SidebarPlugin(Badge):
         if not composer:return
         if self.test_host or not self.composer_usage_enabled():
             if composer.host:composer.destroy()
-        elif self.composer_foreground():
-            composer.refresh(self.target)
+        elif self.target and self.win.u.IsWindowVisible(self.target) and not self.win.u.IsIconic(self.target):
+            composer.refresh(self.target, background=not self.composer_foreground())
             self.arm_composer_wake(composer)
         elif composer.host:
             composer.suspend()
@@ -940,8 +1028,11 @@ class SidebarPlugin(Badge):
         # continue at a very low cadence while the host is in background mode.
         # All network work still runs on a worker thread.
         if not self.test_host:self.check_for_update()
+        if not self.test_host and getattr(self,'gateway_patch',None):
+            self.gateway_patch.tick(self.config.get('realtimeMetricsEnabled',True))
         if not self.sync_power_mode():
             if not self.target or not self.win.u.IsWindow(self.target):self.find_target()
+            self.refresh_composer()
             return
         self.ensure_child_front()
         if not self.test_host:self.telemetry.poll()
@@ -952,6 +1043,7 @@ class SidebarPlugin(Badge):
         if self.config.get('activityEnabled',True):self.monitor_gpt_boundary()
         try:self.reload_config()
         except OSError:self.config_error='配置文件暂不可读，保留上次有效配置'
+        if not self.test_host:self.check_pool_selection()
         self.refresh_composer()
         if time.time()>=self.next_usage and not self.usage_busy:self.refresh_usage()
         if time.time()>=self.next_month and not self.month_busy:self.refresh_month()
@@ -1020,15 +1112,18 @@ class SidebarPlugin(Badge):
             status['composerUsage']=composer.status()
         elif composer and self.inline_composer_owns_target():
             status['composerUsage']={'mode':'inline'}
+        elif composer:
+            status['composerUsage']={'mode':'inline', 'connected':False,
+                                    'enabled':composer_enabled(self.config)}
         if status!=getattr(self,'last_plugin_status',None):
             path=CONFIG.with_name('test-sidebar-status.json' if self.test_host else 'sidebar-status.json')
             if write_runtime_json(path,status):self.last_plugin_status=status
 
     def window_proc(self,hwnd,msg,wp,lp):
-        if msg==0x113 and wp==TOOLTIP_OPEN_TIMER and hwnd==getattr(self,'controller',None):
-            try:self.paint_tooltip_opening()
+        if msg==0x113 and wp==TOOLTIP_MOTION_TIMER and hwnd==getattr(self,'controller',None):
+            try:self.paint_tooltip_motion()
             except Exception:
-                self.track_hover(False);self.log_error()
+                self.hide_tooltip();self.log_error()
             return 0
         composer=getattr(self,'composer_usage',None)
         if composer:
@@ -1040,7 +1135,10 @@ class SidebarPlugin(Badge):
                 return 0
         if msg==0x200 and hwnd in (self.hwnd,self.tooltip):
             # Wake only the existing hover timer, never the network workers.
-            if self.background_hover_hit() and getattr(self,'hover_timer_ms',None) is None:
+            motion=getattr(self,'tooltip_motion',None)
+            if hwnd==self.hwnd and motion and not motion[2] and self.background_hover_hit():
+                self.poll_hover()  # The normal hover tick can be slower than the fade.
+            elif self.background_hover_hit() and getattr(self,'hover_timer_ms',None) is None:
                 self.set_hover_cadence(150);self.poll_hover()
             return 0
         if (msg==ANCHOR_READY or (msg==0x113 and wp==ANCHOR_WAKE_TIMER)) and hwnd==self.controller:
@@ -1118,6 +1216,7 @@ class SidebarPlugin(Badge):
                 if composer and before!=composer.status():self.write_status()
             return 0
         if hwnd==self.tooltip:
+            if not self.tooltip_active and msg in (0x202,0x204,0x205,0x20A,0x7B):return 0
             if msg==0x202:
                 x=C.c_short(lp & 65535).value/self.scale;y=C.c_short((lp>>16)&65535).value/self.scale
                 index=self.hover_hit(x,y)
@@ -1210,7 +1309,7 @@ class SidebarPlugin(Badge):
         self.details_process=subprocess.Popen([str(Path(sys.executable).with_name('pythonw.exe')),str(CONFIG.with_name('sidebar_details.py')),section,item.get('provider','openai')],creationflags=subprocess.CREATE_NO_WINDOW)
 
     def close(self):
-        self.stop_tooltip_opening()
+        self.stop_tooltip_motion()
         composer=getattr(self,'composer_usage',None)
         if composer:composer.destroy()
         super().close()

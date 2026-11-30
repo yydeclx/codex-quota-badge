@@ -8,12 +8,14 @@ import subprocess
 import sys
 import time
 import tkinter as tk
+import version
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from sidebar_data import ROOT,load_config,validate_config
 from sidebar_modules import MODULES,local_url
 from sidebar_telemetry import recent_description,speed_description
 from manager_widgets import RoundButton,RoundPanel,VersionBadge,SlimScrollbar
 from font_fallback import ui_family
+from runtime_health import read_runtime_health
 
 def open_thread(identity):
     if not re.fullmatch(r'[0-9a-f-]{36}',identity):raise ValueError('Invalid thread identity')
@@ -115,7 +117,7 @@ class Details:
         style=ttk.Style();style.theme_use('clam')
         self.root.geometry(f'{self.p(440)}x{min(self.p(560),self.root.winfo_screenheight()-self.p(75))}')
         self.root.minsize(self.p(380),self.p(360));self.root.configure(bg=self.BG)
-        self.section=section;self.provider=provider;self.snapshot={};self.runtime_status={};self.sidebar_status={};self.update_status={};self.key=None;self.timer=None;self.request_stamp=time.time()
+        self.section=section;self.provider=provider;self.snapshot={};self.runtime_status={};self.sidebar_status={};self.update_status={};self.runtime_health={};self.key=None;self.timer=None;self.request_stamp=time.time()
         self.refreshing=False;self.rendering=False;self.closed=False;self.view_identity=None;self.reveal_timer=None
         head=tk.Frame(self.root,bg=self.BG,padx=self.p(20),pady=self.p(15));head.pack(fill='x')
         title_row=tk.Frame(head,bg=self.BG);title_row.pack(fill='x')
@@ -180,6 +182,7 @@ class Details:
         b=RoundButton(parent,text,safe,self.font(11),self.s,width=width);b.pack(anchor='w',pady=(self.p(5),0));return b
     def select(self,key):
         if self.section!=key:self.section=key;self.key=None
+        if self.section=='diagnostics':self.runtime_health=read_runtime_health(ROOT)
         self.render();self.canvas.yview_moveto(0)
     def focus_refresh(self,event):
         if event.widget!=self.root or self.refreshing or self.rendering or self.closed:return
@@ -217,6 +220,9 @@ class Details:
                 self.root.deiconify();self.root.lift();self.root.focus_force()
         except (OSError,ValueError,KeyError):pass
         try:
+            # Resolve external page requests first; only the visible diagnostics
+            # page needs health files and process probes.
+            if self.section=='diagnostics':self.runtime_health=read_runtime_health(ROOT)
             self.render()
         except Exception:
             self.subtitle.set('更新暂不可用 · 保留上次内容，稍后重试')
@@ -244,7 +250,7 @@ class Details:
         elif self.section=='chain':
             content=chain_visible_content(self.snapshot,self.provider)
         elif self.section=='weekly_quota':content=[self.snapshot.get('quota'),self.snapshot.get('quotaHistory')]
-        elif self.section=='diagnostics':content=[self.snapshot.get('quota'),self.snapshot.get('quotaHistory'),self.snapshot.get('diagnostics'),self.runtime_status,self.sidebar_status]
+        elif self.section=='diagnostics':content=[self.snapshot.get('quota'),self.snapshot.get('quotaHistory'),self.snapshot.get('diagnostics'),self.runtime_status,self.sidebar_status,self.runtime_health]
         elif self.section=='services':content=self.snapshot.get('modules',{}).get('services',[])
         else:content=load_config().get('shortcuts',[])
         stale=time.time()-self.snapshot.get('updatedAt',0)>20
@@ -259,7 +265,7 @@ class Details:
         staged.place(x=-100000,y=0,width=max(1,self.canvas.winfo_width()))
         self.body=staged
         try:
-            if not self.snapshot:self.card('正在读取','打开侧栏后自动加载')
+            if not self.snapshot and self.section!='diagnostics':self.card('正在读取','打开侧栏后自动加载')
             elif self.section.startswith('tasks_'):self.tasks()
             elif self.section=='chain':self.chain()
             elif self.section=='weekly_quota':self.quota()
@@ -287,7 +293,7 @@ class Details:
         for section,b in self.nav:b.select(section==self.section or section=='tasks_running' and self.section.startswith('tasks_'))
         self.subtitle.set('数据已过期 · 请启动侧栏' if stale else '本机状态 · 自动更新')
     def update_version_badge(self):
-        extra=self.snapshot.get('diagnostics') or {};local=extra.get('pluginVersion') or self.sidebar_status.get('pluginVersion') or '—'
+        local=version.PLUGIN_VERSION
         state=self.update_status.get('state')
         checked=self.update_status.get('checkedAt')
         if state=='update_available':
@@ -371,7 +377,7 @@ class Details:
         self.root.clipboard_clear();self.root.clipboard_append(diagnostic(self.snapshot,self.provider));self.root.update();self.subtitle.set('诊断摘要已复制 · 不含密钥和正文')
     def quota(self):
         q=self.snapshot.get('quota') or {};cycle=self.snapshot.get('quotaHistory')
-        account_label={'main':'主账号','secondary':'副账号'}.get(q.get('quotaAccount'),'')
+        account_label={'main':'主账号','secondary':'号池账号'}.get(q.get('quotaAccount'),'')
         self.card(account_label+'周额度',f"剩余 {q.get('remaining','—')}%")
         if not cycle:self.card('开始记录后显示每日变化');return
         reset=dt.datetime.fromtimestamp(cycle['reset']);hours=max(0,int((cycle['reset']-time.time())/3600))
@@ -389,6 +395,9 @@ class Details:
         detail=(f"\n{cycle['attributionConfidence']}置信度 · {cycle.get('calibrationIntervals',0)} 个额度下降区间用于校准。" if cycle.get('attributionConfidence') else '')
         self.card('记录范围',f"从 {dt.datetime.fromtimestamp(cycle['firstAt']):%m/%d %H:%M} 开始采样。\n归因估算：{note}。"+detail+(f"\n检测到 {cycle['corrections']} 次额度回调，已从消耗中扣减。" if cycle['corrections'] else ''))
     def diagnostics_page(self):
+        for key,title in (('inline','内嵌底栏'),('gateway','网关实时补丁')):
+            health=self.runtime_health.get(key,{})
+            self.card(title+' · '+health.get('label','未知'),health.get('detail','尚无状态记录'))
         snapshot=self.snapshot;quota=snapshot.get('quota') or {};cycle=snapshot.get('quotaHistory') or {};extra=snapshot.get('diagnostics') or {}
         runtime=self.runtime_status or {};sidebar=self.sidebar_status or {};usage=sidebar.get('usage') or {}
         chains=snapshot.get('chains') or {};gpt=chains.get('openai') or {};latest=gpt.get('latest') or {}
@@ -417,7 +426,7 @@ class Details:
         self.card('额度采样',f'上次边界采样：{time_value(boundary)}\n本周期完整采样：{value(cycle,"completeSamples")}\n首次采样：{time_value(cycle.get("firstAt"))}\n最后采样：{time_value(cycle.get("lastAt"))}')
         self.card('下降归因',f'未分配下降：{percent(cycle.get("unallocated"))}\n其他来源下降：{percent(cycle.get("otherUsed"))}\n修正次数：{value(cycle,"corrections")}')
         plugin_version=extra.get('pluginVersion') or sidebar.get('pluginVersion') or runtime.get('pluginVersion') or unknown
-        self.card('插件运行信息',f'插件版本：{plugin_version}\n快照版本：{value(snapshot,"version")}\n侧栏状态版本：{value(sidebar,"version")}\n刷新间隔：{value(sidebar,"refreshSeconds",lambda x:f"{x} 秒")}\n运行模式：{value(runtime,"mode",str)}\n当前可见：{value(runtime,"visible",lambda x:"是" if x else "否")}\n背景模式：{value(runtime,"background",str)}')
+        self.card('插件运行信息',f'程序版本：{version.PLUGIN_VERSION}\n进程上报版本：{plugin_version}\n快照版本：{value(snapshot,"version")}\n侧栏状态版本：{value(sidebar,"version")}\n刷新间隔：{value(sidebar,"refreshSeconds",lambda x:f"{x} 秒")}\n运行模式：{value(runtime,"mode",str)}\n当前可见：{value(runtime,"visible",lambda x:"是" if x else "否")}\n背景模式：{value(runtime,"background",str)}')
         self.note('诊断仅使用本地脱敏状态，缺少字段显示“未知”。\n不读取密钥、Cookie 或会话正文。')
     def services(self):
         rows=self.snapshot.get('modules',{}).get('services',[])

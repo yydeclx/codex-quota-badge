@@ -13,7 +13,7 @@ from sidebar_telemetry import Telemetry
 
 class LiveMetricsTests(unittest.TestCase):
     def details(self,**values):
-        request={'requestId':'a','startedAt':1000000,**values}
+        request={'requestId':'a','startedAt':1000000,'usageStatus':'reported',**values}
         return {'generatedAt':1008000,'ageMs':0,'requests':[request]}
 
     def test_waiting_advances_from_sample_and_monotonic_age(self):
@@ -36,16 +36,25 @@ class LiveMetricsTests(unittest.TestCase):
 
     def test_frozen_counter_does_not_slow_down_on_repaint(self):
         details=self.details(firstOutputMs=2000,lastOutputMs=6000,outputTokens=80)
-        self.assertEqual(request_metrics(details)['output'],'约 20 tok/s')
+        self.assertEqual(request_metrics(details)['output'],'20 tok/s')
         details['ageMs']=2500
-        self.assertEqual(request_metrics(details)['output'],'约 20 tok/s')
+        self.assertEqual(request_metrics(details)['output'],'20 tok/s')
         self.assertEqual(request_metrics(details)['state'],'waiting')
 
     def test_generation_window_and_waiting_after_output(self):
         details=self.details(firstOutputMs=4000,genStartMs=2000,lastOutputMs=6000,outputTokens=80)
-        self.assertEqual(request_metrics(details)['output'],'约 20 tok/s')
+        self.assertEqual(request_metrics(details)['output'],'20 tok/s')
         details['requests'][0]['outputTokens']=None
         self.assertEqual(request_metrics(details)['output'],'未提供')
+
+    def test_live_count_uses_its_observation_time_not_later_text(self):
+        details=self.details(firstOutputMs=2000,lastOutputMs=6000,outputTokens=80,outputTokensAtMs=6000)
+        self.assertEqual(request_metrics(details)['output'],'20 tok/s')
+        details['requests'][0]['lastOutputMs']=8000
+        self.assertEqual(request_metrics(details)['output'],'20 tok/s')
+        details['requests'][0]['outputTokensAtMs']=9000
+        details['requests'][0]['durationMs']=8000
+        self.assertNotIn('tok/s',request_metrics(details)['output'])
 
     def test_newest_request_drives_both_state_and_metrics(self):
         details=self.details(firstOutputMs=2000,lastOutputMs=8000,outputTokens=80)
@@ -103,7 +112,7 @@ class LiveMetricsTests(unittest.TestCase):
             path.write_text(json.dumps({'provider':'SKG','timestamp':1000000,'status':200,
                 'durationMs':10000,'firstOutputMs':4000,'genStartMs':2000,'lastOutputMs':6000,
                 'conversationId':'01a1810f-07d7-7441-b7fb-696712c83807','requestId':'ocx-a',
-                'usage':{'outputTokens':80},'prompt':'never retain'})+'\n',encoding='utf-8')
+                'usageStatus':'reported','usage':{'outputTokens':80},'prompt':'never retain'})+'\n',encoding='utf-8')
             telemetry=Telemetry(path);telemetry._records();row=telemetry.rows['SKG'][0]
             self.assertEqual(row['decodeTokPerSecond'],20)
             self.assertEqual(row['requestId'],'ocx-a')
@@ -127,7 +136,7 @@ class LiveMetricsTests(unittest.TestCase):
 class GatewayMetricsTests(unittest.TestCase):
     def details(self,**values):
         return {'generatedAt':1008000,'ageMs':0,'supportsLive':True,
-                'requests':[{'requestId':'r','startedAt':1000000,'durationMs':8000,**values}]}
+                'requests':[{'requestId':'r','startedAt':1000000,'durationMs':8000,'usageStatus':'reported',**values}]}
 
     def test_zero_counter_before_first_delta_is_still_waiting(self):
         for timing in ({},{'firstOutputMs':None,'lastOutputMs':None,'genStartMs':None}):
@@ -135,11 +144,11 @@ class GatewayMetricsTests(unittest.TestCase):
             self.assertEqual(metrics['first'],'等待 8.0s')
             self.assertEqual(metrics['output'],'—');self.assertEqual(metrics['state'],'waiting')
 
-    def test_estimated_character_counter_displays_an_approximate_rate(self):
+    def test_estimated_character_counter_never_supplies_a_rate(self):
         details=self.details(outputTokens=80,firstOutputMs=2000,genStartMs=2000,
                              lastOutputMs=8000,estimated=True,usageStatus='estimated',usageSource='characters')
         metrics=request_metrics(details)
-        self.assertEqual(metrics['output'],'约 13 tok/s')
+        self.assertNotIn('tok/s',metrics['output'])
         self.assertTrue(metrics['request']['estimated'])
         self.assertEqual(metrics['request']['usageSource'],'characters')
         self.assertFalse(metrics['finished'])
@@ -150,10 +159,10 @@ class GatewayMetricsTests(unittest.TestCase):
             details['generatedAt']=stamp
             metrics=request_metrics(details)
             self.assertEqual(metrics['first'],'2.0s');self.assertEqual(metrics['state'],'output')
-            self.assertEqual(metrics['output'],'约 13 tok/s')
+            self.assertEqual(metrics['output'],'13 tok/s')
             details['ageMs']=2100
             self.assertEqual(request_metrics(details)['state'],'waiting')
-            self.assertEqual(request_metrics(details)['output'],'约 13 tok/s')
+            self.assertEqual(request_metrics(details)['output'],'13 tok/s')
 
     def test_clock_regression_without_relative_duration_does_not_make_zero_measurements(self):
         details=self.details(durationMs=None,outputTokens=0);details['generatedAt']=999000
@@ -185,7 +194,7 @@ class GatewayMetricsTests(unittest.TestCase):
         details['finishedRequests']=details.pop('requests');details['requests']=[]
         metrics=request_metrics(details)
         self.assertTrue(metrics['finished']);self.assertEqual(metrics['state'],'idle')
-        self.assertEqual(metrics['first'],'2.0s');self.assertEqual(metrics['output'],'约 20 tok/s')
+        self.assertEqual(metrics['first'],'2.0s');self.assertEqual(metrics['output'],'20 tok/s')
         details['ageMs']=2500
         self.assertEqual(request_metrics(details),metrics)
         details['requests']=[{'requestId':'new','startedAt':1007000,'durationMs':1000,'outputTokens':0}]
@@ -208,7 +217,7 @@ class GatewayMetricsTests(unittest.TestCase):
     def test_first_delta_at_zero_is_a_valid_frozen_first_byte(self):
         details=self.details(outputTokens=80,firstOutputMs=0,genStartMs=0,lastOutputMs=8000)
         self.assertEqual(request_metrics(details)['first'],'0.0s')
-        self.assertEqual(request_metrics(details)['output'],'约 10 tok/s')
+        self.assertEqual(request_metrics(details)['output'],'10 tok/s')
 
     def test_activity_to_metrics_wait_output_finish_and_expiry(self):
         now=[100.0]
@@ -224,14 +233,15 @@ class GatewayMetricsTests(unittest.TestCase):
         request.update(durationMs=8000,firstOutputMs=2000,genStartMs=2000,lastOutputMs=8000,outputTokens=120)
         data['generatedAt']=1008000;now[0]=101;activity._refresh()
         details=activity.details('SKG');metrics=request_metrics(details)
-        self.assertEqual((metrics['first'],metrics['output'],metrics['state']),('2.0s','约 20 tok/s','output'))
+        self.assertEqual((metrics['first'],metrics['output'],metrics['state']),('2.0s','输出中…','output'))
         self.assertEqual(metrics['request']['retries'],1)
         self.assertIsNone(request_metrics(activity.details('OCX')))
+        request.update(usageStatus='reported',usageSource='upstream',estimated=False)
         data['requests']=[];data['finishedRequests']=[request];data['providers']['SKG']['active']=0
         now[0]=102;activity._refresh()
         metrics=request_metrics(activity.details('SKG'))
         self.assertTrue(metrics['finished']);self.assertEqual(metrics['state'],'idle')
-        self.assertEqual(metrics['output'],'约 20 tok/s');self.assertEqual(activity.count('SKG'),0)
+        self.assertEqual(metrics['output'],'20 tok/s');self.assertEqual(activity.count('SKG'),0)
         now[0]=105.001
         self.assertIsNone(request_metrics(activity.details('SKG')))
 
@@ -302,21 +312,40 @@ class CardMetricsTests(unittest.TestCase):
         call=self.render(details,self.history())
         self.assertEqual(call.kwargs['activity_status'],'waiting')
         self.assertEqual(call.kwargs['live_first'],'等待 1.0s')
-        self.assertEqual(call.kwargs['live_output'],'—')
-        self.assertEqual(call.kwargs['previous_speed'],'约 20 tok/s')
+        self.assertEqual(call.kwargs['live_output'],'20 tok/s')
+        self.assertTrue(call.kwargs['previous_output'])
+        self.assertEqual(call.kwargs['previous_speed'],'10 tok/s')
+
+    def test_live_report_wins_and_stale_or_estimated_falls_back(self):
+        row={'startedAt':1007000,'durationMs':3000,'firstOutputMs':500,
+             'lastOutputMs':2500,'usageStatus':'reported','outputTokens':70}
+        live=self.render({'requests':[row]},self.history())
+        self.assertEqual(live.kwargs['live_output'],'35 tok/s')
+        self.assertFalse(live.kwargs['previous_output'])
+        for details in ({'requests':[row],'stale':True},
+                        {'requests':[{**row,'usageStatus':'estimated'}]},
+                        {'requests':[{**row,'lastOutputMs':None}]}):
+            with self.subTest(details=details):
+                fallback=self.render(details,self.history())
+                self.assertTrue(fallback.kwargs['previous_output'])
+                self.assertEqual(fallback.kwargs['live_output'],'20 tok/s')
+        empty=self.render({},dict(latest=None,previous=None,samples=[],trend=None))
+        self.assertEqual(empty.kwargs['live_output'],'—')
+        self.assertFalse(empty.kwargs['previous_output'])
 
     def test_running_turn_shows_its_latest_completed_sample_without_claiming_live_speed(self):
         snapshot={'tasks':{'tasks_running':[{'id':'t','provider':'SKG','startedAt':1000,'title':'test'}]}}
         call=self.render({'requests':[]},self.history(),snapshot)
         self.assertEqual(call.kwargs['live_first'],'1.0s')
-        self.assertEqual(call.kwargs['live_output'],'约 20 tok/s')
-        self.assertEqual(call.kwargs['previous_speed'],'约 10 tok/s')
-        self.assertIn('展示本轮最近请求；流中速度未提供',call.args[4])
+        self.assertEqual(call.kwargs['live_output'],'20 tok/s')
+        self.assertEqual(call.kwargs['previous_speed'],'10 tok/s')
+        self.assertTrue(call.kwargs['previous_output'])
 
     def test_other_turn_metrics_are_not_presented_as_current(self):
         call=self.render({'requests':[]},self.history(),{'tasks':{'tasks_running':[{'id':'other','provider':'SKG','startedAt':1000,'title':'test'}]}})
         self.assertIsNone(call.kwargs['live_first'])
-        self.assertEqual(call.kwargs['live_output'],'未提供')
+        self.assertTrue(call.kwargs['previous_output'])
+        self.assertEqual(call.kwargs['live_output'],'20 tok/s')
 
 
 if __name__=='__main__':unittest.main()

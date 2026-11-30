@@ -50,7 +50,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result['end'], BASE + 3600)
         self.assertEqual(result['method'], 'usage-log')
         self.assertEqual(result['requests'], [
-            {'at': BASE, 'start': BASE, 'end': BASE + 20, 'weight': 76, 'account': None},
+            {'at': BASE, 'start': BASE, 'end': BASE + 20, 'weight': 76, 'account': None,
+             'events': [(BASE,38),(BASE+20,38)]},
             {'at': BASE + 301, 'start': BASE + 301, 'end': BASE + 301, 'weight': 38, 'account': None}])
 
     def test_details_missing_use_total_and_cache_read_alias(self):
@@ -155,10 +156,55 @@ class EvidenceTests(unittest.TestCase):
         full = self.collect(BASE, BASE + 320)
         self.assertTrue(full['complete'])
         self.assertEqual(full['requests'], [{'at': BASE + 305, 'start': BASE + 305,
-                                             'end': BASE + 310, 'weight': 76, 'account': None}])
+                                             'end': BASE + 310, 'weight': 76, 'account': None,
+                                             'events': [(BASE+305,38),(BASE+310,38)]}])
         self.assertEqual(self.collect(BASE, BASE + 300)['requests'], [])
         self.assertEqual(self.total(self.collect(BASE + 300, BASE + 309)), 38)
         self.assertEqual(self.collect(BASE + 310, BASE + 310)['requests'][0]['at'], BASE + 310)
+
+    def test_late_report_repairs_only_the_same_request_missing_usage(self):
+        self.write(entry('coverage',usage={'totalTokens':0}),
+                   entry('late',BASE+20,usage=None),entry('still-missing',BASE+40,usage=None))
+        self.assertFalse(self.collect()['complete'])
+        self.write(entry('late',BASE+20),append=True)
+        partial=self.collect()
+        self.assertFalse(partial['complete'])
+        self.assertTrue(any(lo<=BASE+20<=hi for lo,hi in partial['coverageRanges']))
+        self.assertFalse(any(lo<=BASE+40<=hi for lo,hi in partial['coverageRanges']))
+        self.write(entry('still-missing',BASE+40),append=True)
+        fixed=self.collect()
+        self.assertTrue(fixed['complete']);self.assertEqual(self.total(fixed),76)
+        self.assertNotIn("'late'",repr(next(iter(evidence._CACHES.values()))))
+        self.assertEqual(fixed,self.collect())
+
+    def test_repaired_missing_report_survives_restart_and_null_snapshot(self):
+        self.write(entry('coverage',usage={'totalTokens':0}),entry('late',BASE+20,usage=None),
+                   entry('late',BASE+20),entry('late',BASE+20,usage=None))
+        result=self.collect()
+        self.assertTrue(result['complete']);self.assertEqual(self.total(result),38)
+        evidence._CACHES.clear()
+        self.assertEqual(self.collect(),result)
+
+    def test_missing_request_metadata_remains_bounded(self):
+        self.write(*(entry(str(i),BASE+i,usage=None) for i in range(10)))
+        with patch.object(evidence,'_MAX_RECORDS',3):
+            result=self.collect()
+        cache=next(iter(evidence._CACHES.values()))
+        self.assertLessEqual(len(cache.missing),3)
+        self.assertFalse(result['complete'])
+
+    def test_failed_status_cannot_repair_missing_usage_but_measured_zero_can(self):
+        self.write(entry('coverage',usage={'totalTokens':0}),entry('late',BASE+20,usage=None))
+        self.collect()
+        self.write(entry('late',BASE+20,status=502,usage=None),append=True)
+        self.assertFalse(self.collect()['complete'])
+        self.write(entry('late',BASE+20,usage={'totalTokens':0}),append=True)
+        self.assertTrue(self.collect()['complete'])
+        self.write(entry('late',BASE+20,usage=None),append=True)
+        result=self.collect()
+        self.assertTrue(result['complete']);self.assertEqual(result['requests'],[])
+        evidence._CACHES.clear()
+        self.assertEqual(self.collect(),result)
 
     def test_duplicate_completion_updates_at_without_adding_work(self):
         self.write(entry('same', BASE, durationMs=1_000))
@@ -229,6 +275,76 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(boundary['requests'][0]['account'], 'secondary-cache-id')
         self.assertEqual(boundary['requests'][0]['start'], BASE + 20)
         self.assertEqual(self.total(narrow), 38)
+
+    def test_pool_labels_match_exact_member_with_all_official_provider_names(self):
+        labels = evidence.account_label_map([
+            {'id': 'pool-a', 'isMain': False, 'logLabel': 'p123abc'},
+            {'id': 'pool-b', 'isMain': False, 'logLabel': 'p456def'}])
+        self.write(entry('a', provider='openai-p123abc', accountLogLabel='p123abc'),
+                   entry('b', provider='chatgpt-p456def'),
+                   entry('c', provider='openai-multi', accountLogLabel='p123abc'),
+                   entry('d', accountLogLabel='main'))
+        result = evidence.collect_requests(self.home, BASE, BASE + 3600,
+                                           {'pool-a', 'pool-b', '__main__'}, account_labels=labels)
+        self.assertEqual({r['account']: r['weight'] for r in result['requests']},
+                         {'pool-a': 76, 'pool-b': 38, '__main__': 38})
+
+    def test_pool_fallback_matches_only_when_no_valid_durable_label(self):
+        import hashlib
+        fallback = 'p' + hashlib.sha256(b'pool-a').hexdigest()[:6]
+        labels = evidence.account_label_map([{'id': 'pool-a', 'isMain': False}])
+        self.assertEqual(labels[fallback], 'pool-a')
+        self.assertNotIn(fallback, evidence.account_label_map([
+            {'id': 'pool-a', 'isMain': False, 'logLabel': 'p123abc'}]))
+        self.write(entry(provider='openai-' + fallback))
+        result = evidence.collect_requests(self.home, BASE, BASE + 3600,
+                                           {'pool-a'}, account_labels=labels)
+        self.assertEqual(result['requests'][0]['account'], 'pool-a')
+
+    def test_pool_conflicts_unknown_labels_and_collisions_cannot_borrow_accounts(self):
+        labels = evidence.account_label_map([
+            {'id': 'pool-a', 'isMain': False, 'logLabel': 'p123abc'},
+            {'id': 'pool-b', 'isMain': False, 'logLabel': 'p456def'},
+            {'id': 'collision-a', 'isMain': False, 'logLabel': 'paaaaaa'},
+            {'id': 'collision-b', 'isMain': False, 'logLabel': 'paaaaaa'}])
+        self.write(entry('conflict', provider='openai-p123abc', accountLogLabel='p456def'),
+                   entry('unknown', provider='openai-p999999'),
+                   entry('collision', provider='openai-paaaaaa'),
+                   entry('id-conflict', provider='openai-p123abc', actualAccountId='pool-b'),
+                   entry('main-conflict', provider='openai-main', accountLogLabel='p123abc'),
+                   entry('bare', currentAccount='pool-a'))
+        result = evidence.collect_requests(self.home, BASE, BASE + 3600,
+                                           {'pool-a', 'collision-a'}, account_labels=labels)
+        self.assertTrue(all(r['account'] is None for r in result['requests']))
+        self.assertEqual(sum(r['weight'] for r in result['requests'] if r.get('accountHint')), 190)
+        self.assertEqual(sum(r['weight'] for r in result['requests'] if not r.get('accountHint')), 38)
+
+    def test_pool_switch_and_label_map_change_reuse_raw_hints_without_selection_leak(self):
+        self.write(entry('a', provider='openai-p123abc'), entry('b', provider='openai-p456def'))
+        labels = {'p123abc': 'pool-a', 'p456def': 'pool-b'}
+        def collect(allowed, mapping=labels):
+            return evidence.collect_requests(self.home, BASE, BASE + 3600,
+                                              allowed, account_labels=mapping)['requests']
+        first = collect({'pool-a'})
+        self.assertEqual(sum(r['weight'] for r in first if r['account'] == 'pool-a'), 38)
+        with patch.object(evidence, '_ingest', side_effect=AssertionError('reparsed')):
+            second = collect({'pool-b'})
+            unmapped = collect({'pool-a', 'pool-b'}, {})
+            again = collect({'pool-a'})
+        self.assertEqual(sum(r['weight'] for r in second if r['account'] == 'pool-b'), 38)
+        self.assertTrue(all(r['account'] is None and r['accountHint'] for r in unmapped))
+        self.assertEqual(first, again)
+
+    def test_duplicate_request_conflicting_pool_labels_stay_unresolved(self):
+        self.write(entry(provider='openai-p123abc'))
+        evidence.collect_requests(self.home, BASE, BASE + 3600, {'pool-a', 'pool-b'})
+        self.write(entry(provider='openai-p456def'), append=True)
+        result = evidence.collect_requests(self.home, BASE, BASE + 3600,
+                                           {'pool-a', 'pool-b'},
+                                           account_labels={'p123abc': 'pool-a', 'p456def': 'pool-b'})
+        self.assertEqual(self.total(result), 38)
+        self.assertIsNone(result['requests'][0]['account'])
+        self.assertTrue(result['requests'][0]['accountHint'])
 
     def test_same_file_fast_path_no_open_or_parse_and_result_is_detached(self):
         self.write(entry())

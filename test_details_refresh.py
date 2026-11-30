@@ -15,6 +15,7 @@ from PIL import Image
 from sidebar_details import Details, chain_visible_content
 from manager_widgets import RoundButton
 from tooltip_card import Header
+from version import PLUGIN_VERSION
 
 
 def fixture():
@@ -22,7 +23,7 @@ def fixture():
     latest={'timestamp':now*1000,'durationMs':15200,'outcome':'completed',
             'status':200,'servedModel':'custom_openai/gpt-5.6-sol',
             'firstOutputMs':8700,'decodeTokPerSecond':79,'requestedEffort':'high'}
-    return {'updatedAt':now,'diagnostics':{'pluginVersion':'1.4.1'},
+    return {'updatedAt':now,'diagnostics':{'pluginVersion':PLUGIN_VERSION},
             'modules':{'updatedAt':now,'tasks':{'tasks_running':[],
                        'tasks_pending':[],'tasks_done':[]}},
             'chains':{provider:{'state':'idle','detailed':True,'active':None,
@@ -35,7 +36,7 @@ def widgets(parent):
     return [parent]+[item for child in parent.winfo_children() for item in widgets(child)]
 
 
-def capture(app):
+def capture(app, widget=None):
     w=app.win;hwnd=w.u.GetAncestor(app.root.winfo_id(),2);rect=W.RECT()
     w.u.GetWindowRect(hwnd,C.byref(rect));width,height=rect.right-rect.left,rect.bottom-rect.top
     w.g.CreateDIBSection.argtypes=[W.HDC,C.c_void_p,W.UINT,C.POINTER(C.c_void_p),W.HANDLE,W.DWORD]
@@ -46,7 +47,11 @@ def capture(app):
     previous=w.g.SelectObject(dc,bitmap)
     try:
         if not w.u.PrintWindow(hwnd,dc,2):raise RuntimeError('PrintWindow failed')
-        return Image.frombytes('RGB',(width,height),C.string_at(bits,width*height*4),'raw','BGRX')
+        image=Image.frombytes('RGB',(width,height),C.string_at(bits,width*height*4),'raw','BGRX')
+        if widget is not None:
+            x,y=widget.winfo_rootx()-rect.left,widget.winfo_rooty()-rect.top
+            image=image.crop((x,y,x+widget.winfo_width(),y+widget.winfo_height()))
+        return image
     finally:
         w.g.SelectObject(dc,previous);w.g.DeleteObject(bitmap);w.g.DeleteDC(dc)
 
@@ -102,7 +107,9 @@ class NativeRefreshTests(unittest.TestCase):
                 # Windows may deliver child-window paints just after Tk's scroll
                 # geometry settles. Sample complete frames, not that transition.
                 for _ in range(3):app.root.update();time.sleep(.025)
-                baseline=capture(app)
+                # The OS titlebar changes on focus even when content is stable.
+                # Compare the visible page; geometry/header are checked above.
+                baseline=capture(app,app.canvas)
                 # Let the real two-second polling run; only hidden fields change.
                 deadline=time.perf_counter()+4.5;samples=0
                 while time.perf_counter()<deadline:
@@ -110,7 +117,7 @@ class NativeRefreshTests(unittest.TestCase):
                     self.assertEqual(scroll,app.canvas.yview());samples+=1;time.sleep(.04)
                 self.assertGreaterEqual(len(reads),3)
                 for _ in range(3):app.root.update();time.sleep(.025)
-                self.assertEqual(baseline.tobytes(),capture(app).tobytes())
+                self.assertEqual(baseline.tobytes(),capture(app,app.canvas).tobytes())
                 data['chains']['SKG']['latest']['decodeTokPerSecond']=103
                 app.refresh();app.root.update()
                 self.assertEqual(before,widgets(app.body))

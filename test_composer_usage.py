@@ -3,15 +3,69 @@ import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from composer_anchor import ABSENT, BLOCKED, NO_MAIN, ComposerSample
+from composer_anchor import ABSENT, BLOCKED, COVERED, NO_MAIN, ComposerSample
 from composer_usage import ComposerUsage, FADE_TIME, HOVER_DELAY, LEAVE_DELAY, PULSE_TIME, OBSTRUCTION_GRACE, IDENTITY_GRACE, popup_position, render_dot, render_summary, summary_layout
 from session_usage_view import format_view
 from test_session_usage_card import ENDED, SESSION, SNAPSHOT
 
 
 class ComposerUsageTests(unittest.TestCase):
+    def test_open_card_does_not_reorder_its_own_summary_on_each_refresh(self):
+        user = SimpleNamespace(IsWindowVisible=lambda hwnd: True, GetParent=lambda hwnd: 10,
+                               GetWindow=Mock(side_effect=lambda hwnd, kind: {11:12, 12:None}[hwnd]),
+                               SetWindowPos=Mock())
+        controls = ComposerUsage(SimpleNamespace(win=SimpleNamespace(u=user)), None)
+        controls.host, controls.window, controls.popup, controls.open = 10, 11, 12, True
+        controls.ensure_front()
+        controls.ensure_front()
+        user.SetWindowPos.assert_not_called()
+
+    def test_missing_inline_bridge_never_enables_native_overlay(self):
+        from sidebar_plugin import SidebarPlugin
+        for config, lease, expected in (
+            ({'composerDisplayEnabled': True}, False, False),
+            ({'composerDisplayEnabled': True}, True, False),
+            ({'composerDisplayEnabled': False}, False, False),
+            ({'items': [{'type': 'session_usage', 'enabled': True}]}, False, False),
+            ({'composerDisplayEnabled': True, 'inlineComposerRequired': False}, False, False),
+        ):
+            owner = SimpleNamespace(config=config, inline_composer_owns_target=lambda: lease)
+            with self.subTest(config=config, lease=lease):
+                self.assertEqual(SidebarPlugin.composer_usage_enabled(owner), expected)
+
+    def test_child_position_failure_is_retryable_without_false_cache(self):
+        api = Mock()
+        api.GetParent.return_value = 100
+        control = ComposerUsage(SimpleNamespace(win=SimpleNamespace(u=api)), None)
+        control.host = 100
+        surface = Mock(size=SimpleNamespace(cx=200, cy=30))
+        api.ClientToScreen.return_value = False
+        self.assertFalse(control._present_child(101, surface, (20, 40)))
+        api.SetWindowPos.assert_not_called()
+        api.ClientToScreen.return_value = True
+        api.SetWindowPos.return_value = False
+        self.assertFalse(control._present_child(101, surface, (20, 40)))
+        self.assertEqual(control.child_geometry, {})
+        surface.present.assert_not_called()
+        api.SetWindowPos.return_value = True
+        self.assertTrue(control._present_child(101, surface, (20, 40)))
+        count = api.SetWindowPos.call_count
+        self.assertTrue(control._present_child(101, surface, (20, 40)))
+        self.assertEqual(api.SetWindowPos.call_count, count)
+
+    def test_modal_cover_keeps_existing_anchor_and_conversation(self):
+        follow = Mock()
+        control = ComposerUsage(SimpleNamespace(), SimpleNamespace(follow=follow))
+        layout = ((0, 0, 900, 900), 96)
+        location = (300, 820, 690, 860)
+        control._accept_observation(ComposerSample(location, 'A'), layout, 1.)
+        for when in (2., 12., 60.):
+            control._accept_observation(ComposerSample(COVERED, None), layout, when)
+        self.assertEqual(control.anchor, location)
+        follow.assert_called_once_with('A')
+
     def test_layout_event_wakes_the_idle_tracker_without_waiting_for_heartbeat(self):
         controls = ComposerUsage(SimpleNamespace(), SimpleNamespace())
         controls.next_anchor = 1.75
@@ -79,9 +133,9 @@ class ComposerUsageTests(unittest.TestCase):
         control.composer_running = True
         sample = {'session': 'existing', 'turn_state': 'active', 'metrics':
                   {'speed': '72 tok/s', 'speed_label': '上次输出速度', 'context': '42%', 'cache': '85.2%'}}
-        expected = ('思考中', 'active', ('—', '42%', '85.2%'))
+        expected = ('上次 72 tok/s', 'active', ('72 tok/s', '42%', '85.2%'))
         self.assertEqual(control._summary_content(sample), expected)
-        self.assertEqual(control._summary_content({'session': 'existing'}), expected)
+        self.assertEqual(control._summary_content({'session': 'existing'}), ('思考中', 'active', ('—', '42%', '85.2%')))
         old_card, _ = summary_layout(1, 256, 26, '—', '42%', '85.2%', with_dot=True, status='思考中')
         no_values, _ = summary_layout(1, 256, 26, '—', '—', '—', with_dot=True, status='思考中')
         self.assertNotEqual(old_card.tobytes(), no_values.tobytes())
@@ -178,7 +232,30 @@ def _native_scenario():
         controls.next_anchor = float('inf')
         controls.refresh(host)
         assert controls.rect and w.u.IsWindowVisible(controls.window)
-        assert controls.status() == {'visible':True, 'anchor':anchor, 'rect':controls.rect}
+        assert controls.status() == {'mode':'native-child', 'visible':True, 'anchor':anchor, 'rect':controls.rect}
+        for handle in (controls.window, controls.popup):
+            assert w.u.GetParent(handle) == host
+            style = w.u.GetWindowLongPtrW(handle, -16)
+            assert style & 0x40000000 and not style & 0x80000000
+        # Native parenting follows the host immediately, even before a UIA scan.
+        original = controls._bounds(controls.window)
+        assert w.u.SetWindowPos(host, None, positions[0] + 40, positions[1] + 25, 0, 0, 0x15)
+        assert controls._bounds(controls.window) == tuple(v + (25 if i % 2 else 40) for i,v in enumerate(original))
+        assert w.u.SetWindowPos(host, None, positions[0], positions[1], 0, 0, 0x15)
+        w.u.ShowWindow(host, 0)
+        assert not w.u.IsWindowVisible(controls.window)
+        w.u.ShowWindow(host, 4)
+        assert w.u.IsWindowVisible(controls.window)
+        # Background refresh must consume the pending UIA result rather than
+        # cancelling it on every heartbeat by cycling suspend/resume.
+        controls.suspend()
+        background_generation = controls.generation
+        controls.next_anchor = float('inf')
+        controls.result.put((background_generation, layout, monotonic(), anchor))
+        controls.refresh(host, background=True)
+        assert controls.generation == background_generation and controls.suspended
+        assert controls.anchor == anchor and controls.timer_ms is None
+        controls.refresh(host)
         left, top, right, bottom = controls.rect
         assert anchor[0] <= left < right <= anchor[2] and anchor[1] <= top < bottom <= anchor[3]
         assert abs(left + right - anchor[0] - anchor[2]) <= 1
@@ -235,9 +312,9 @@ def _native_scenario():
         old_sample = {'speed': '72 tok/s', 'speed_label': '上次输出速度'}
         assert controls._summary_content({'turn_state': 'active', 'metrics': old_sample})[0] == '正在启动'
         controls.new_chat = False
-        live = {'speed': '约 80 tok/s', 'speed_label': '生成速度'}
-        assert controls._summary_content({'turn_state': 'active', 'metrics': old_sample})[0] == '思考中'
-        assert controls._summary_content({'session': 'other-test-chat', 'turn_state': 'active', 'metrics': live}) == (None, 'active', ('约 80 tok/s', '—', '—'))
+        live = {'speed': '80 tok/s', 'speed_label': '生成速度'}
+        assert controls._summary_content({'turn_state': 'active', 'metrics': old_sample})[0] == '上次 72 tok/s'
+        assert controls._summary_content({'session': 'other-test-chat', 'turn_state': 'active', 'metrics': live}) == (None, 'active', ('80 tok/s', '—', '—'))
         assert controls._summary_content({'turn_state': 'completed', 'metrics': live})[0] == '思考中'
         monitor.selected = SESSION['id']
         observe(ComposerSample(anchor, 'A', pane, running=False))
@@ -317,7 +394,7 @@ def _native_scenario():
         assert not controls.rect and not w.u.IsWindowVisible(controls.window)
         assert not controls.open and not w.u.IsWindowVisible(controls.popup)
         assert controls.timer_ms is None
-        assert controls.status() == {'visible':False, 'anchor':None, 'rect':None}
+        assert controls.status() == {'mode':'native-child', 'visible':False, 'anchor':None, 'rect':None}
     finally:
         controls.destroy()
         w.u.DestroyWindow(host)

@@ -27,7 +27,7 @@ class QuotaAccountSelectionTests(unittest.TestCase):
             patcher = patch.object(quota, name, side_effect=AssertionError('unscoped read'))
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.config = {'codexAccounts': [
+        self.config = {'activeCodexAccountId': 'secondary-fixture-A', 'codexAccounts': [
             {'id': 'secondary-fixture-A', 'isMain': False, 'plan': 'team',
              'email': 'DO-NOT-PUBLISH', 'token': 'DO-NOT-PUBLISH'}]}
         self.cache = {'quotas': {
@@ -94,7 +94,7 @@ class QuotaAccountSelectionTests(unittest.TestCase):
         self.config['codexAccounts'][0]['plan'] = 'plus'
         self.save()
         self.assertEqual(quota.fetch_quota('secondary')['quotaAccountKey'], first)
-        self.config['codexAccounts'][0]['id'] = 'secondary-fixture-B'
+        self.config['codexAccounts'][0]['id'] = self.config['activeCodexAccountId'] = 'secondary-fixture-B'
         self.cache['quotas']['secondary-fixture-B'] = self.observation(20)
         self.save()
         self.assertNotEqual(quota.fetch_quota('secondary')['quotaAccountKey'], first)
@@ -131,11 +131,26 @@ class QuotaAccountSelectionTests(unittest.TestCase):
             quota.fetch_quota('secondary')
         self.assertEqual(quota.fetch_quota()['remaining'], 63)
 
-    def test_multiple_secondaries_are_ambiguous_even_if_only_one_has_cache(self):
-        self.config['codexAccounts'].append({'id': 'other-secondary', 'isMain': False})
+    def test_follows_selected_member_across_switches_without_borrowing_quota(self):
+        self.config['codexAccounts'].insert(0, {'id': 'other', 'isMain': False})
+        self.cache['quotas']['other'] = self.observation(0)
         self.save()
-        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+        first = quota.fetch_quota('secondary')
+        self.assertEqual(first['remaining'], 50)
+        self.config['activeCodexAccountId'] = 'other'
+        self.save()
+        other = quota.fetch_quota('secondary')
+        self.assertEqual(other['remaining'], 100)
+        self.assertNotEqual(other['quotaAccountKey'], first['quotaAccountKey'])
+        del self.cache['quotas']['other']
+        self.save()
+        with self.assertRaises(ValueError):
             quota.fetch_quota('secondary')
+        for missing in (None, '', '__main__', 'removed'):
+            self.config['activeCodexAccountId'] = missing
+            self.save()
+            with self.assertRaises(ValueError):
+                quota.fetch_quota('secondary')
 
     def test_main_config_row_does_not_count_as_secondary(self):
         self.config['codexAccounts'].insert(0, {'id': '__main__', 'isMain': True})

@@ -162,29 +162,44 @@ def _read_file(path, signature, identity_key, budget, deadline):
             if digest != identity_key:
                 return ()
             size = signature[2]
-            count = min(TAIL_BYTES, budget[0], size)
-            if count <= 0 or time.monotonic() >= deadline:
+            # Retain the early endpoints as well as the tail. A long rollout's
+            # tail alone often starts after the useful calibration interval.
+            head_start = stream.tell()
+            head_count = min(max(0, HEAD_BYTES-head_start), budget[0], max(0, size-head_start))
+            head = stream.read(head_count)
+            budget[0] -= len(head)
+            head_end = head_start + len(head)
+            tail_count = min(TAIL_BYTES, max(0, size-head_end))
+            count = min(budget[0], tail_count)
+            start = size-count  # A shortened read must still retain the newest tail.
+            if time.monotonic() >= deadline:
                 return ()
-            start = size-count
             stream.seek(start)
             raw = stream.read(count)
             budget[0] -= len(raw)
-        # A tail may begin inside a JSON line. Conservatively drop that first line.
-        if start:
+        # Join adjacent regions so a line spanning their boundary stays intact.
+        # Disjoint tails may start mid-line; only complete JSON records count.
+        if start == head_end:
+            chunks = (head + raw,)
+        else:
             boundary = raw.find(b'\n')
             raw = raw[boundary+1:] if boundary >= 0 else b''
+            chunks = (head, raw)
         complete = True
-        for line in raw.splitlines(keepends=True):
-            if time.monotonic() >= deadline:
-                complete = False
-                break
-            if not line.endswith(b'\n'):
-                continue
-            sample = _sample(line)
-            if sample is not None:
-                samples.append(sample)
+        for chunk in chunks:
+            for line in chunk.splitlines(keepends=True):
+                if time.monotonic() >= deadline:
+                    complete = False
+                    break
+                if not line.endswith(b'\n'):
+                    continue
+                sample = _sample(line)
+                if sample is not None:
+                    samples.append(sample)
+            if not complete:break
         # A total-budget-shortened tail is not a reusable complete per-file cache.
-        if complete and count == min(TAIL_BYTES, size) and _signature(path) == signature:
+        if (complete and head_end == min(HEAD_BYTES, size) and count == tail_count
+                and _signature(path) == signature):
             _remember(_FILE_CACHE, key, (signature, digest, tuple(samples)))
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         pass

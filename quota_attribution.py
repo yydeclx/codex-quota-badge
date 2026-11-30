@@ -70,7 +70,15 @@ def stable_between(rows, start, end):
 
 class RequestIndex:
     def __init__(self,rows):
-        self.rows=sorted((r for r in rows if isinstance(r,dict) and number(r.get('at'),None) is not None),key=lambda r:r['at'])
+        expanded=[]
+        for r in rows:
+            if not isinstance(r,dict) or number(r.get('at'),None) is None:continue
+            if 'events' in r:
+                for at,weight in r['events']:
+                    expanded.append({'at':at,'weight':weight,'account':r.get('account'),
+                                     'accountHint':r.get('accountHint',False)})
+            else:expanded.append(r)
+        self.rows=sorted(expanded,key=lambda r:r['at'])
         self.times=[r['at'] for r in self.rows]
 
     def between(self,start,end):
@@ -82,7 +90,7 @@ class RequestIndex:
 def request_weights(requests, start, end, selected, allow_unscoped):
     days={}; total=0
     for r in requests.between(start,end) if isinstance(requests,RequestIndex) else requests:
-        if r.get('account') != selected and not (r.get('account') is None and allow_unscoped):continue
+        if r.get('account') != selected and not (r.get('account') is None and allow_unscoped and not r.get('accountHint')):continue
         at=number(r.get('at'),None); weight=number(r.get('weight'))
         if at is None or not weight:continue
         lo=number(r.get('start'),at); hi=number(r.get('end'),at)
@@ -147,69 +155,55 @@ def estimate(quota, selected, accounts, request_data):
     requests=RequestIndex(request_data.get('requests',[]))
     intervals=[]; calibration_drop=calibration_work=0.; matched_intervals=0
     matches = []
-    calibration_pending=[];unscoped_calibrated=False
+    calibration_pending=[]
     for a,b in zip(rows,rows[1:]):
         start,stop=a['at'],b['at'];delta=max(0,a['remaining']-b['remaining'])
-        # Native responses pass identity/window checks; the live endpoint selects
-        # the explicit account. Both support temporal estimates, not device proof.
-        native_match=selected=='__main__' and (a['source'] in ('native-response','live-account') or b['source'] in ('native-response','live-account'))
-        exclusive=native_match
-        work,days=request_weights(requests,start,stop,selected,exclusive)
+        # A quota response identifies the balance, not the payer of an unlabelled
+        # gateway request. Only exact account requests can enter calibration.
+        work,days=request_weights(requests,start,stop,selected,False)
         covered=(request_data.get('coverageComplete',request_data.get('complete')) is True
-                 and number(request_data.get('start'),end)<=start)
+                 and number(request_data.get('start'),end)<=start
+                 and number(request_data.get('end'),end)>=stop)
         if 'coverageRanges' in request_data:
             covered=any(lo<=start and stop<=hi for lo,hi in request_data['coverageRanges'])
-        clean=(covered and 0<stop-start<=3600 and a['source']!='legacy-window'
+        clean=(covered and 0<stop-start<=900 and a['source']!='legacy-window'
                and b['source']!='legacy-window' and b['remaining']<=a['remaining'])
-        calibration_pending=[p for p in calibration_pending if stop-p[0]<=900]
+        calibration_pending=[r for r in calibration_pending if stop-r['at']<=900]
         if not clean:calibration_pending=[]
         if clean:
             calibration_work+=work
-            if work:calibration_pending.append((stop,work))
+            calibration_pending.extend(r for r in requests.between(start,stop)
+                                       if start<r['at']<=stop and r.get('account')==selected
+                                       and number(r.get('weight')))
             if delta and calibration_pending:
-                matches.append((stop, delta, sum(w for _, w in calibration_pending)))
+                work,days=request_weights(calibration_pending,math.nextafter(stop-900,-math.inf),stop,selected,False)
+                matches.append((stop, delta, work))
                 calibration_drop+=delta;matched_intervals+=1
-                unscoped_calibrated=unscoped_calibrated or exclusive
                 calibration_pending=[]
-        intervals.append({'start':start,'end':stop,'delta':a['remaining']-b['remaining'],'work':work,'days':days,'exclusive':exclusive,
-                          'nativeMatch':native_match and covered and 0<stop-start<=900})
+        intervals.append({'start':start,'end':stop,'delta':a['remaining']-b['remaining'],'work':work,'days':days,
+                          'accountMatch':bool(work) and clean})
     limits = calibrated_limits(matches)
     calibration_drop -= sum(drop - limits[stop] for stop, drop, _ in matches if stop in limits)
     rate=calibration_drop/calibration_work if calibration_work and calibration_drop else 0
-    # Historical unlabelled requests can only be extrapolated after an actual
-    # uniquely correlated interval, not from the selected role/currentAccount.
-    unscoped_calibrated=bool(rate and unscoped_calibrated)
     first=rows[0];initial=max(0,100-first['remaining'])
-    work,days=request_weights(requests,begin,first['at'],selected,unscoped_calibrated)
+    work,days=request_weights(requests,begin,first['at'],selected,False)
     intervals.insert(0,{'start':begin,'end':first['at'],'delta':initial,'work':work,'days':days,'initial':True})
-    # Long gaps use the learned account-specific rate too. Explicit account
-    # requests never get borrowed by the other account; ambiguous requests only
-    # inherit a low-confidence calibration, never a fixed prior.
-    if rate:
-        for interval in intervals[1:]:
-            if interval['end']-interval['start']>3600 and unscoped_calibrated:
-                interval['work'],interval['days']=request_weights(requests,interval['start'],interval['end'],selected,True)
-    local_days={};other_days={};local_total=other_total=0;pending=[]
+    # Historical gaps use only the measured rate for this account and retained
+    # exact-account work. Missing requests never become synthetic local work.
+    local_days={};other_days={};local_total=other_total=0
     for interval in intervals:
-        pending=[p for p in pending if 0<=interval['end']-p['end']<=900]
         if interval['delta']<0:
             credit={'localDays':local_days,'otherDays':other_days,
                     'localUsed':local_total/10000,'otherUsed':other_total/10000}
             apply_credit(credit,-interval['delta'])
             local_total=_units(credit['localUsed']);other_total=_units(credit['otherUsed'])
-            pending=[]
             continue
         if interval['delta']==0:
-            if interval['work']:pending.append(interval)
             continue
         work=interval['work'];days=dict(interval['days'])
-        for previous in pending:
-            work+=previous['work']
-            for day,weight in previous['days'].items():days[day]=days.get(day,0)+weight
-        pending=[]
         budget=_units(interval['delta'])
         local=min(budget,_units(rate*work)) if rate else 0
-        if interval.get('nativeMatch') and work:
+        if interval.get('accountMatch') and work:
             # Direct temporal correlation is stronger than extrapolating a
             # token coefficient; still an estimate, not a device billing proof.
             local=budget
@@ -235,7 +229,7 @@ def estimate(quota, selected, accounts, request_data):
             elif units:add_points(rows_out,date_at(end),units/10000)
         local_total,other_total=local_target,other_target
     dates=sorted(set(local_days)|set(other_days))
-    confidence='低' if (initial or not request_data.get('complete') or unscoped_calibrated or matched_intervals<3) else '中'
+    confidence='低' if (initial or not request_data.get('complete') or matched_intervals<3) else '中'
     return {'reset':reset,'firstAt':first['at'],'firstRemaining':first['remaining'],
             'lastAt':end,'lastRemaining':quota['remaining'],'localUsed':local_total/10000,'otherUsed':other_total/10000,
             'localDays':local_days,'otherDays':other_days,
@@ -245,13 +239,13 @@ def estimate(quota, selected, accounts, request_data):
             'attributionConfidence':confidence,'calibrationIntervals':matched_intervals,
             'requestLogCovered':request_data.get('complete') is True,'requestEvidenceCount':len(requests.rows),
             'estimatedInitialPoints':initial,'workloadRate':rate,
-            'attributionNote':('按账号额度变化与请求工作量估算；缺口回推，非本机含未获本机证据的余量'
-                               if rate else '尚无足够账号关联样本；未获本机证据的余量暂估为非本机')}
+            'attributionNote':('按精确账号请求与额度变化关联估算；历史按实测系数回推，无法精确识别设备；非本机含证据不足的余量'
+                               if rate else '尚无足够精确账号关联样本，无法识别设备；证据不足的余量暂估为非本机')}
 
 
 def prepare(quota, home, storage):
     """Run on the existing quota worker. No network, polling thread or timer."""
-    from quota_evidence import collect_requests
+    from quota_evidence import collect_requests, account_label_map
     from quota_native_evidence import collect_native_samples
     home,storage=Path(home),Path(storage)
     with _LOCK:
@@ -275,13 +269,15 @@ def prepare(quota, home, storage):
                               if isinstance(account_identity,str) and 0<len(account_identity)<=1024 else None)
             if ident==selected and quota.get('quotaIdentity') is not None and quota['quotaIdentity']!=account_identity:
                 raise ValueError('Account identity changed during observation')
-            identity_changed=bool(saved and account_identity and saved.get('identity')!=account_identity)
+            config_row=next((r for r in config['codexAccounts'] if isinstance(r,dict) and r.get('id')==ident),{})
+            generation=config_row.get('planCredentialGeneration')
+            if type(generation) is not int:generation=None
+            identity_changed=bool(saved and (saved.get('identity')!=account_identity
+                                           or saved.get('generation')!=generation))
             if identity_changed:saved={}
             records=[r for r in saved.get('samples',[]) if isinstance(r,dict) and r.get('source') in ('cache','account-cache','native-response','live-account')]
             current_reset=reset if ident==selected else stamp(current.get('weeklyResetAt'))
             if current_reset is None:accounts[ident]=[];continue
-            config_row=next((r for r in config['codexAccounts'] if isinstance(r,dict) and r.get('id')==ident),{})
-            generation=config_row.get('planCredentialGeneration')
             history_matches=(ident!='__main__' or isinstance(identity,str) and history.get('identity')==identity)
             for raw in history.get('samples',[]) if history_matches else ():
                 if isinstance(generation,int) and not isinstance(generation,bool) and raw.get('credentialGeneration')!=generation:continue
@@ -291,7 +287,7 @@ def prepare(quota, home, storage):
                         value=sample(raw.get('observedAt'),100-used,window.get('resetAtMs'),'account-cache')
                         if value:records.append(value)
             used=number(current.get('weeklyPercent'),None)
-            value=sample(current.get('updatedAt'),100-used if used is not None else None,current_reset,'cache')
+            value=sample(current.get('updatedAt'),100-used if used is not None else None,current.get('weeklyResetAt'),'cache')
             if value:records.append(value)
             # Never seed from a rendered ledger (even matching reset/role). It
             # has neither an independently verified identity nor raw provenance.
@@ -306,10 +302,12 @@ def prepare(quota, home, storage):
             records=normalized(records,current_reset,max(end,stamp(current.get('updatedAt')) or end))
             records = retain_samples(records)
             accounts[ident]=records
-            state.setdefault('accounts',{})[key]={'identity':account_identity,'samples':records,'bootstrapped':True}
+            state.setdefault('accounts',{})[key]={'identity':account_identity,'generation':generation,
+                                                'samples':records,'bootstrapped':True}
         state['accounts']={hashlib.sha256(i.encode()).hexdigest():state['accounts'].get(hashlib.sha256(i.encode()).hexdigest(),{}) for i in ids}
         if state!=read_json(path):
             from sidebar_modules import atomic_json
             atomic_json(path,state)
-        requests=collect_requests(home,reset-604800,end,ids)
+        requests=collect_requests(home,reset-604800,end,ids,
+                                  account_labels=account_label_map(config['codexAccounts']))
         return estimate(quota,selected,accounts,requests)

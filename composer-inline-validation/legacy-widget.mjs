@@ -201,7 +201,7 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
   let activityEnabled = true;
   let lastUsage = null;
   let hasShownSessionSummary = false;
-  let previousTurn = null, observedActiveTurn = null, measuredSpeed = null, settling = 0;
+  let previousTurn = null, observedActiveTurn = null, settling = 0;
   let enabled = true, disposed = false, dark = false, summaryText = '';
   let open = false, pinned = false, suppressHover = false, overPill = false, overCard = false;
   let hoverTimer = 0, hideTimer = 0;
@@ -220,18 +220,10 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
   }
 
   function isSpeed(value) {
-    return typeof value === 'string' && /^(?:约 )?[0-9]+ tok\/s$/.test(value);
+    return typeof value === 'string' && /^[0-9]+(?:\.[0-9]+)? tok\/s$/.test(value);
   }
 
-  function renderSummary() {
-    if (!slot) return;
-    // A cold history scan can yield request speed before context and cache.
-    // Keep the slot reserved and make the first idle summary a single paint.
-    if (context.id && !context.starting && !hasShownSessionSummary && (!view || view.usage_loading)) {
-      pill.disabled = true;
-      return;
-    }
-    if (context.id && view && !view.usage_loading) hasShownSessionSummary = true;
+  function speedReading() {
     const metrics = view?.metrics;
     const active = !context.draft && view?.turn_state === 'active';
     // The native Stop button and the final sample can arrive in either order.
@@ -240,11 +232,26 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
       (view.turn_id === observedActiveTurn || (previousTurn && view.turn_id !== previousTurn));
     const awaitingFinalSample = settling && previousTurn === view?.turn_id && !finished;
     const running = active || ((context.starting || awaitingFinalSample) && !finished);
-    const reported = isSpeed(metrics?.speed) && metrics.speed_label !== '上次输出速度' ? metrics.speed : null;
-    const measured = view?.turn_id && measuredSpeed?.turn === view.turn_id ? measuredSpeed.value : null;
-    const waitingForSpeed = running && !(active && (reported || measured));
-    const startingNewChat = waitingForSpeed && (context.newChat || (active && view.first_turn_active));
-    const status = startingNewChat ? '正在启动' : waitingForSpeed ? (summaryStyle === 'english' ? 'Thinking' : '思考中') : context.draft ? '就绪' : '';
+    // A delayed rollout can still contain the predecessor after Stop disappears.
+    const pendingTurn = (running && !active) || (previousTurn && previousTurn === view?.turn_id);
+    const previous = metrics?.speed_label === '上次输出速度';
+    const current = !pendingTurn && !previous && isSpeed(metrics?.speed) ? metrics.speed : null;
+    const historical = previous && isSpeed(metrics.speed) ? metrics.speed : view?.summary_speed;
+    return {running, current, previous: !current && isSpeed(historical) ? historical : null};
+  }
+
+  function renderSummary() {
+    if (!slot) return;
+    // Reserve the idle slot until the first complete usage snapshot. An already
+    // active turn may show its speed or fallback immediately.
+    if (context.id && !context.starting && view?.turn_state !== 'active'
+        && !hasShownSessionSummary && (!view || view.usage_loading)) {
+      pill.disabled = true;
+      return;
+    }
+    if (context.id && view && !view.usage_loading) hasShownSessionSummary = true;
+    const {running, current, previous} = speedReading();
+    const status = context.draft ? '就绪' : context.newChat && !context.id && context.starting ? '正在启动' : '';
     const state = running ? 'active' : context.draft ? 'ready' :
       view?.dot_state === undefined ? view?.turn_state : view.dot_state;
     widget.toggleAttribute('data-ready', status === '就绪');
@@ -254,19 +261,17 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
     if (dot.dataset.state !== dotState) dot.dataset.state = dotState;
     pill.removeAttribute('data-narrow');
 
-    const speed = reported || (active ? measured : null) || metrics?.speed || view?.summary_speed;
     const groups = [];
     const [contextLabel, cacheLabel, separator] = summaryStyle === 'english' ? ['Ctx ', 'Cache ', ' · '] :
       summaryStyle === 'compact' ? ['上下文', '缓存', ' / '] : ['上下文 ', '缓存 ', ' · '];
-    if (!context.draft && !startingNewChat) {
-      const showPlaceholders = waitingForSpeed;
+    if (!context.draft && context.id) {
+      const showPlaceholders = running && !current;
       const usageContext = lastUsage?.context;
       const usageCache = lastUsage?.cache;
       if (usageContext || showPlaceholders) groups.push(contextLabel + (usageContext || '—'));
       if (usageCache || showPlaceholders) groups.push(cacheLabel + (usageCache || '—'));
     }
-    let lead = status || (isSpeed(speed) ? speed : '— tok/s');
-    if (summaryStyle === 'english' && lead.startsWith('约 ')) lead = '~' + lead.slice(2);
+    let lead = status || current || previous || '—';
     summaryText = [lead, ...groups].join(separator);
     const { width, height } = pill.getBoundingClientRect();
     const zoom = pill.currentCSSZoom || 1;
@@ -386,6 +391,7 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
     if (disposed || !slot) return;
     syncTheme();
     renderSummary();
+    if (open) refreshCardSpeed(controls.querySelector('[data-speed-kpi]'));
     updateGeometry();
   }
 
@@ -434,16 +440,9 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
   }
 
   function acceptView(next) {
-    // A read that has not found the turn yet must not erase an already rendered frame.
-    if (view?.turn_id && !next.turn_id && (context.starting || view.turn_state !== 'active')) return;
     if (view?.turn_id && next.turn_id === view.turn_id && view.turn_state === 'completed' && next.turn_state === 'active') return;
     view = next;
-    if (next.turn_state === 'active' && next.turn_id) {
-      observedActiveTurn = next.turn_id;
-      if (isSpeed(next.metrics?.speed) && next.metrics.speed_label !== '上次输出速度') {
-        measuredSpeed = {turn: next.turn_id, value: next.metrics.speed};
-      }
-    }
+    if (next.turn_state === 'active' && next.turn_id) observedActiveTurn = next.turn_id;
     for (const key of ['context', 'cache']) {
       const value = next.metrics?.[key];
       if (value && value !== '—') (lastUsage ??= {})[key] = value;
@@ -547,14 +546,27 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
     return section;
   }
 
+  function refreshCardSpeed(cell) {
+    if (!cell) return;
+    const {current, previous} = speedReading();
+    const exact = view?.metrics?.detail?.speed_value;
+    const speed = current && validNumber(exact) ? exact.toFixed(1) + ' tok/s' : current || previous;
+    const label = previous ? '上一轮输出速度' : '生成速度';
+    if (cell.firstElementChild.textContent !== label) cell.firstElementChild.textContent = label;
+    if (cell.dataset.reading === (speed || '—')) return;
+    cell.dataset.reading = speed || '—';
+    const number = cell.querySelector('strong');
+    number.textContent = speed ? speed.slice(0, -6) + ' ' : '—';
+    if (speed) number.append(node('small', null, 't/s'));
+  }
+
   function summaryCard(result) {
     const metrics = result.metrics, d = metrics.detail;
     const blue = '#2b7fff', pale = '#93c5fd', slate = '#94a3b8', violet = '#6366f1', green = '#059669';
     const remaining = validNumber(d.window) && validNumber(d.used) ? Math.max(0, d.window - d.used) : null;
-    const speed = validNumber(d.speed_value) ? d.speed_value.toFixed(1) + ' tok/s' : metrics.speed;
     const kpis = node('div', 'usage-card-kpis');
     for (const [label, value, extra, tone] of [
-      [metrics.speed_label || '生成速度', speed, validNumber(d.first_ms) ? '首字 ' + duration(d.first_ms) : metrics.timing, 'ink'],
+      ['生成速度', '—', validNumber(d.first_ms) ? '首字 ' + duration(d.first_ms) : metrics.timing, 'ink'],
       ['上下文窗口', metrics.context, '余 ' + amount(remaining, true) + ' / ' + amount(d.window, true), 'blue'],
       ['累计缓存命中', metrics.cache, metrics.last_cache.replace('最近调用 ', '本步 '), 'green'],
     ]) {
@@ -566,6 +578,8 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
       cell.append(node('div', 'usage-card-muted', label), number, node('div', 'usage-card-muted', extra));
       kpis.append(cell);
     }
+    kpis.firstElementChild.dataset.speedKpi = '';
+    refreshCardSpeed(kpis.firstElementChild);
     const [newContext, cachedContext] = d.context_input;
     const context = metricBlock('当前上下文', inThousands(d.used) + ' / ' + amount(d.window, true), d.window,
       [['新增 ' + amount(newContext), newContext, blue], ['缓存 ' + inThousands(cachedContext), cachedContext, pale]], metrics.context_ratio);
@@ -768,11 +782,10 @@ function mountInlineUsage(root, { resolveSlot, readView }) {
         view = null;
         lastUsage = null;
         hasShownSessionSummary = false;
-        previousTurn = observedActiveTurn = measuredSpeed = null;
+        previousTurn = observedActiveTurn = null;
       } else if (next.starting && !context.starting) {
         previousTurn = view?.turn_state === 'completed' ? view.turn_id : null;
         observedActiveTurn = null;
-        measuredSpeed = null;
       } else if (!next.starting && context.starting && previousTurn && view?.turn_id === previousTurn) {
         // A short turn can finish between samples; avoid briefly showing its predecessor.
         settling = win.setTimeout(() => { settling = 0; layout(); }, 1000);

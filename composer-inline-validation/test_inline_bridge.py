@@ -11,6 +11,80 @@ from usage_bridge import UsageBridge
 
 
 class InlineBridgeTest(unittest.TestCase):
+    def test_lost_renderer_session_is_reattached(self):
+        with TemporaryDirectory() as tmp:
+            attachments = []
+            def call(method, params):
+                if method == 'Target.getTargets':
+                    return {'targetInfos': [{'type': 'page', 'url': 'app://-/index.html', 'targetId': 'target'}]}
+                if method == 'Target.attachToTarget':
+                    attachments.append(len(attachments) + 1)
+                    return {'sessionId': str(attachments[-1])}
+                return {}
+            def evaluate(sid, expression):
+                if sid == '1': raise RuntimeError('detached session')
+                return {'mounted': True, 'id': None, 'card': None, 'generation': 1, 'draft': True}
+            renderer = Mock(call=Mock(side_effect=call), evaluate=Mock(side_effect=evaluate))
+            proc = Mock(pid=123, poll=Mock(side_effect=[None, None, 0, 0]))
+            bridge = Mock()
+            bridge.appearance.return_value = {}
+            bridge.enabled.return_value = True
+            bridge.summary.return_value = None
+            reports = []
+            with patch.object(launch, 'sleep'):
+                self.assertEqual(launch.attach(proc, renderer, '', Path(tmp), bridge, Mock(), reports.append,
+                                               managed=True), 'closed')
+            self.assertEqual(attachments, [1, 2])
+            self.assertEqual(reports[-1]['state'], 'active')
+            renderer.call.assert_any_call('Target.detachFromTarget', {'sessionId': '1'})
+
+    def test_transient_timeouts_keep_connection_until_renderer_recovers(self):
+        from queue import Empty
+        with TemporaryDirectory() as tmp:
+            targets = {'targetInfos': [{'type': 'page', 'url': 'app://-/index.html', 'targetId': 'target'}]}
+            target_calls = iter([Empty(), targets, targets])
+            ready = {'mounted': True, 'id': None, 'card': None, 'generation': 1, 'draft': True}
+            status_calls = iter([Empty(), ready.copy(), ready.copy()])
+            def call(method, params):
+                result = next(target_calls) if method == 'Target.getTargets' else {'sessionId': 'renderer'}
+                if isinstance(result, Exception): raise result
+                return result
+            def evaluate(sid, expression):
+                if 'status()' in expression:
+                    result = next(status_calls)
+                    if isinstance(result, Exception): raise result
+                    return result
+            renderer = Mock(call=Mock(side_effect=call), evaluate=Mock(side_effect=evaluate))
+            proc = Mock(pid=123, poll=Mock(side_effect=[None, None, None, 0, 0]))
+            bridge = Mock()
+            bridge.appearance.return_value = {}
+            bridge.enabled.return_value = True
+            bridge.summary.return_value = None
+            reports = []
+            with patch.object(launch, 'sleep') as pause:
+                result = launch.attach(proc, renderer, '', Path(tmp), bridge, Mock(), reports.append, managed=True)
+            self.assertEqual(result, 'closed')
+            self.assertEqual(reports[-1]['state'], 'active')
+            self.assertIn(unittest.mock.call(1), pause.call_args_list)
+            self.assertFalse(any('dispose' in c.args[1] for c in renderer.evaluate.call_args_list))
+
+    def test_asset_block_after_normal_exit_remains_retryable(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / 'ChatGPT.exe'
+            exe.touch()
+            argv = ['launch.py', '--managed', '--wait-pid', '123', '--exe', str(exe),
+                    '--runtime', str(root), '--legacy-config', str(root / 'config.json')]
+            error = launch.RendererAssetUnavailable('legacy-widget.mjs', 'protected-file-header')
+            with patch('sys.argv', argv), patch.object(launch, 'source', side_effect=['readable', error]), \
+                    patch.object(launch, 'wait_for_exit', return_value=True), patch.object(launch, 'UsageBridge'), \
+                    self.assertRaises(SystemExit) as stopped:
+                launch.main()
+            self.assertEqual(stopped.exception.code, 2)
+            status = json.loads((root / 'status.json').read_text(encoding='utf-8'))
+            self.assertEqual((status['state'], status['stage'], status['asset'], status['launcherPid']),
+                             ('blocked', 'checking-assets', error.asset, launch.os.getpid()))
+
     def test_cold_rollout_continues_until_ready_without_summary_cache_delay(self):
         with TemporaryDirectory() as tmp:
             bridge = UsageBridge(Path(tmp), live=False)
@@ -92,6 +166,43 @@ class InlineBridgeTest(unittest.TestCase):
             self.assertEqual(switch_events, [True, False, True])
             self.assertEqual(leases, [0, 3])
             self.assertEqual([row['enabled'] for row in reports], [True, True, False, True, True])
+
+    def test_managed_bridge_waits_for_late_composer(self):
+        bridge = Mock()
+        bridge.enabled.return_value = True
+        proc = SimpleNamespace(pid=42, poll=Mock(side_effect=[None, None, 0, 0]))
+        renderer = Mock()
+        renderer.call.side_effect = [{'targetInfos': []}, {'targetInfos': []}]
+        with TemporaryDirectory() as tmp, patch.object(launch, 'sleep') as sleeper, patch.object(
+                launch, 'monotonic', side_effect=[0, 100, 200]):
+            reports = []
+            result = launch.attach(proc, renderer, '', Path(tmp), bridge, Mock(), reports.append, managed=True)
+            self.assertEqual(result, 'client-exited-before-mount')
+            self.assertEqual(len(reports), 2)
+            self.assertEqual(sleeper.call_count, 2)
+
+    def test_bridge_exits_while_client_keeps_read_pipe_open(self):
+        import subprocess
+        import sys
+        # Exercise real anonymous pipes and process shutdown in an isolated
+        # helper. The fake client holds its output open after attach returns.
+        script = """import os, time, _winapi
+from pathlib import Path
+from unittest.mock import Mock, patch
+import launch
+held = []
+def child(args, **kwargs):
+    for handle in kwargs['startupinfo'].lpAttributeList['handle_list']:
+        held.append(_winapi.DuplicateHandle(-1,handle,-1,0,False,2))
+    return Mock()
+def done(proc, dev, *args, **kwargs):
+    time.sleep(.1)
+    return 'done'
+with patch.object(launch.subprocess,'Popen',side_effect=child), patch.object(launch,'attach',side_effect=done):
+    assert launch.connect(Path('fixture.exe'),Path('.'),Mock(),Mock(),Mock(),managed=True)=='done'
+"""
+        subprocess.run([sys.executable, '-c', script], cwd=Path(launch.__file__).parent,
+                       check=True, timeout=5)
 
     def test_packaged_switch_without_legacy_module(self):
         with TemporaryDirectory() as tmp:

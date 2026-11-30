@@ -39,6 +39,10 @@ class ComposerAnchorTests(unittest.TestCase):
         self.assertEqual(self.gap([self.editor, self.add, self.permissions, self.model]),
                          (1055, 1730, 1910, 1781))
 
+    def test_unnamed_context_icon_still_reserves_its_space(self):
+        nodes = [self.editor, self.add, self.permissions, replace(self.context, name=''), self.model]
+        self.assertEqual(self.gap(nodes), (1055, 1730, 1874, 1781))
+
     def test_stop_action_must_belong_to_composer_toolbar(self):
         gap = self.gap(self.nodes)
         stop = node(anchor._BUTTON, (2130, 1730, 2181, 1781), '停止',

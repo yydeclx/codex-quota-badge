@@ -149,6 +149,54 @@ class NativeEvidenceTests(unittest.TestCase):
             self.assertEqual(self.collect([path], reset=self.reset+121), [])
             self.assertEqual(self.collect([path], identity_key='a'*64), [])
 
+    def test_bounded_head_recovers_missing_calibration_endpoint(self):
+        from quota_attribution import estimate
+        path=self.write([self.event(at=self.now-600,used=20)])
+        with path.open('ab') as stream:
+            stream.write(b'{"type":"padding"}\n'*40000)
+            stream.write(json.dumps(self.event(at=self.now,used=30)).encode()+b'\n')
+        before=path.read_bytes()
+        samples=self.collect([path])
+        self.assertEqual([r['remaining'] for r in samples],[80,70])
+        q={'updatedAt':self.now,'resetsAt':self.reset,'remaining':70}
+        requests={'complete':True,'start':self.reset-evidence.WEEK_SECONDS,'end':self.now,
+                  'requests':[{'at':self.now-300,'weight':100,'account':'__main__'},
+                              {'at':self.now-1000,'weight':150,'account':'__main__'}]}
+        c=estimate(q,'__main__',{'__main__':samples},requests)
+        self.assertEqual((c['localUsed'],c['otherUsed']),(25,5))
+        self.assertEqual(c['calibrationIntervals'],1)
+        self.assertEqual(path.read_bytes(),before)
+
+    def test_head_tail_join_and_total_budget_do_not_duplicate_or_cache_partial_reads(self):
+        path=self.write([self.event(at=self.at+i,used=i) for i in range(20)])
+        with patch.object(evidence,'HEAD_BYTES',333),patch.object(evidence,'TAIL_BYTES',10000):
+            self.assertEqual(len(self.collect([path])),20)
+        evidence._FILE_CACHE.clear()
+        real_open=Path.open
+        reads=[]
+        class Reader:
+            def __init__(self,stream):self.stream=stream
+            def __enter__(self):return self
+            def __exit__(self,*args):self.stream.close()
+            def __getattr__(self,name):return getattr(self.stream,name)
+            def read(self,n):
+                raw=self.stream.read(n);reads.append(len(raw));return raw
+            def readline(self,n):
+                raw=self.stream.readline(n);reads.append(len(raw));return raw
+        def opened(path,*args,**kwargs):return Reader(real_open(path,*args,**kwargs))
+        with patch.object(evidence,'TOTAL_BYTES',600),patch.object(Path,'open',opened):
+            partial=self.collect([path])
+        self.assertLessEqual(sum(reads),600)
+        self.assertLess(len(partial),20)
+        self.assertNotIn(str(path),evidence._FILE_CACHE)
+        self.assertEqual(len(self.collect([path])),20)
+        evidence._FILE_CACHE.clear()
+        with patch.object(evidence,'HEAD_BYTES',333),patch.object(evidence,'TOTAL_BYTES',1000):
+            partial=self.collect([path])
+        self.assertEqual(partial[-1]['at'],self.at+19)
+        self.assertNotIn(str(path),evidence._FILE_CACHE)
+        self.assertEqual(len(self.collect([path])),20)
+
     def test_rotation_append_and_identity_cache(self):
         path = self.write()
         self.collect([path])

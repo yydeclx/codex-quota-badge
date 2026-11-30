@@ -1,4 +1,4 @@
-"""Non-activating statistics control owned by the Codex window."""
+"""Statistics controls embedded as children of the Codex client window."""
 import ctypes as C
 from ctypes import wintypes as W
 from math import cos, tau
@@ -9,7 +9,7 @@ from time import monotonic
 
 from PIL import Image, ImageDraw
 
-from composer_anchor import ABSENT, BLOCKED, NO_MAIN, ComposerSample
+from composer_anchor import ABSENT, BLOCKED, COVERED, NO_MAIN, ComposerSample
 from composer_font import scaled_fonts, width as text_width, write as write_text
 from session_usage_view import is_speed
 from session_usage_card import PAGE_SIZE, WIDTH, render_session_card
@@ -105,6 +105,8 @@ def summary_layout(scale, width, height, speed, context, cache, dark=False, hove
         lead = '~' + lead[2:]
     if status == '思考中' and style == 'english':
         lead = 'Thinking'
+    if status and status.startswith('上次 ') and style == 'english':
+        lead = 'Last ' + status[3:]
     if width_of(lead) > available:
         lead = lead.removeprefix('约 ')
     if width_of(lead) > available:
@@ -117,7 +119,7 @@ def summary_layout(scale, width, height, speed, context, cache, dark=False, hove
     labels, separator = {'english':(('Ctx ', 'Cache '),' · '), 'compact':(('上下文', '缓存'),' / ')}.get(
         style,(('上下文 ', '缓存 '),' · '))
     values = [label + value for value, label in zip((context, cache), labels)
-              if status == '思考中' or (not status and value != '—')]
+              if status == '思考中' or ((not status or status.startswith('上次 ')) and value != '—')]
     if status == '思考中' and width_of(separator.join((lead, *values))) > available:
         regular = scaled_fonts(archive, p(9), bold=bold)
     # Center the visible line, not a reserved speed slot: short speeds
@@ -196,6 +198,7 @@ class ComposerUsage:
         self.motion = False
         self.dark = False
         self.pointer_windows = set()
+        self.child_geometry = {}
         self.suppress_hover = False
         self.fold()
 
@@ -231,7 +234,7 @@ class ComposerUsage:
             self.win.u.ShowWindow(self.window, 0)
 
     def suspend(self):
-        """Let the OS stack this owned summary with Codex during focus changes."""
+        """Keep the embedded summary visible while pausing background animation."""
         u = self.win.u
         if not self.host or not u.IsWindowVisible(self.host) or u.IsIconic(self.host):
             if self.anchor or self.rect:
@@ -260,6 +263,7 @@ class ComposerUsage:
             if handle and self.win.u.IsWindow(handle):
                 self.win.u.DestroyWindow(handle)
         self.popup = self.window = self.host = None
+        self.child_geometry.clear()
         self.dot_patch = None
         if self.summary_surface:
             self.summary_surface.close()
@@ -273,24 +277,52 @@ class ComposerUsage:
 
     def status(self):
         visible = bool(self.rect and self.window and self.win.u.IsWindowVisible(self.window))
-        return {'visible': visible, 'anchor': self.anchor,
+        return {'mode': 'native-child', 'visible': visible, 'anchor': self.anchor,
                 'rect': self._bounds(self.window) if visible else None}
 
     def _make_windows(self):
         u = self.win.u
-        exstyle = 0x80 | 0x08000000 | 0x80000
+        exstyle = 0x08000000 | 0x80000  # NOACTIVATE | LAYERED; never a tool/popup window
+        style = 0x40000000 | 0x04000000  # CHILD | CLIPSIBLINGS
         context = u.SetThreadDpiAwarenessContext(u.GetWindowDpiAwarenessContext(self.host))
         try:
-            self.window = u.CreateWindowExW(exstyle, 'CodexQuotaNativeV2', 'Codex 会话用量', 0x80000000,
+            self.window = u.CreateWindowExW(exstyle, 'CodexQuotaNativeV2', 'Codex 会话用量', style,
                                             0, 0, 1, 1, self.host, None, self.win.instance, None)
-            self.popup = u.CreateWindowExW(exstyle, 'CodexQuotaNativeV2', 'Codex 会话用量详情', 0x80000000,
-                                           0, 0, 1, 1, self.window, None, self.win.instance, None)
+            self.popup = u.CreateWindowExW(exstyle, 'CodexQuotaNativeV2', 'Codex 会话用量详情', style,
+                                           0, 0, 1, 1, self.host, None, self.win.instance, None)
         finally:
             u.SetThreadDpiAwarenessContext(context)
-        if not self.window or not self.popup:
+        if not self.window or not self.popup or any(u.GetParent(h) != self.host for h in (self.window, self.popup)):
             self.destroy()
             return False
         return True
+
+    def _present_child(self, hwnd, surface, position, alpha=255):
+        """Convert UIA screen pixels to host-client pixels before positioning."""
+        u = self.win.u
+        origin = W.POINT()
+        if u.GetParent(hwnd) != self.host or not u.ClientToScreen(self.host, C.byref(origin)):
+            return False
+        geometry = (position[0] - origin.x, position[1] - origin.y, surface.size.cx, surface.size.cy)
+        if self.child_geometry.get(hwnd) != geometry:
+            if not u.SetWindowPos(hwnd, 0, *geometry, 0x10):  # top sibling, no activation
+                return False
+            self.child_geometry[hwnd] = geometry
+        # UpdateLayeredWindow takes screen coordinates even for children.
+        # Keep placement exclusively in SetWindowPos; upload only the pixels.
+        surface.present(hwnd, alpha)
+        return True
+
+    def ensure_front(self):
+        from native_badge import raise_child_above_host_content
+        u = self.win.u
+        for hwnd in (self.window, self.popup if self.open else None):
+            if not hwnd or not u.IsWindowVisible(hwnd) or u.GetParent(hwnd) != self.host:
+                continue
+            # Sidebar and summary share the top band. The open detail card
+            # still wins over its summary if a resize moved that summary up.
+            companions=(getattr(self.owner,'hwnd',None),self.popup if hwnd==self.window else None)
+            raise_child_above_host_content(u,hwnd,self.host,companions)
 
     def navigation_hint(self):
         # Coalesce Chromium's event burst without waiting for the heartbeat.
@@ -317,6 +349,11 @@ class ComposerUsage:
 
     def _accept_observation(self, sample, layout, observed):
         found = sample.anchor if isinstance(sample, ComposerSample) else sample
+        if found is COVERED:
+            # A modal image/menu temporarily hides the accessibility subtree;
+            # it does not move the toolbar or change the selected conversation.
+            self.absent_since = self.blocked_since = self.identity_missing_since = None
+            return
         if isinstance(sample, ComposerSample) and found is NO_MAIN:
             self.new_chat = False
             self.composer_running = False
@@ -416,7 +453,7 @@ class ComposerUsage:
         except OSError:
             return False
 
-    def refresh(self, target):
+    def refresh(self, target, *, background=False):
         now = monotonic()
         if not target:
             self.invalidate()
@@ -427,7 +464,10 @@ class ComposerUsage:
             self.host = target
             executable = self.win.process_path(target)
             self.archive = str(Path(executable).with_name('resources') / 'app.asar') if executable else None
-        self.suspended = False
+        if background:
+            self.suspend()
+        else:
+            self.suspended = False
         bounds = self._bounds(target)
         if not bounds or not self.win.u.IsWindowVisible(target) or self.win.u.IsIconic(target):
             if self.anchor or self.rect or self.busy:
@@ -494,12 +534,15 @@ class ComposerUsage:
             self.pulse_start = now
         dot_changed = self._update_dot(now)
         if changed or dot_changed or (x, y) != self.summary_position:
-            self.summary_surface.present(self.window, position=(x, y))
+            if not self._present_child(self.window, self.summary_surface, (x, y)):
+                self.hide()
+                return
             self.summary_position = (x, y)
         if not self.win.u.IsWindowVisible(self.window):
             self.win.u.ShowWindow(self.window, 4)  # SW_SHOWNOACTIVATE
         if self.open:
             self._draw_popup(view)
+        self.ensure_front()
         self._schedule()
 
     def _summary_content(self, view):
@@ -522,6 +565,8 @@ class ComposerUsage:
         if (self.composer_running or active) and not current_speed:
             if self.new_chat:
                 return '正在启动', 'active', ('—', '—', '—')
+            if is_speed(speed) and metrics.get('speed_label') == '上次输出速度':
+                return '上次 ' + speed, 'active', (speed, context, cache)
             return '思考中', 'active', ('—', context, cache)
         if self.new_chat:
             return '就绪', 'ready', ('—', '—', '—')
@@ -569,7 +614,10 @@ class ComposerUsage:
             self.summary_surface.present(self.window)
 
     def _draw_popup(self, view=None):
-        host = self._bounds(self.host)
+        client, origin = W.RECT(), W.POINT()
+        u = self.win.u
+        host = ((origin.x, origin.y, origin.x + client.right, origin.y + client.bottom)
+                if u.GetClientRect(self.host, C.byref(client)) and u.ClientToScreen(self.host, C.byref(origin)) else None)
         if not (self.rect and host and self.popup):
             self.fold()
             return
@@ -613,7 +661,9 @@ class ComposerUsage:
             y += round((1 - self.opacity) * POPUP_TRAVEL * self.scale)
         frame = x, y, round(255 * self.opacity)
         if frame != self.popup_frame:
-            self.card_surface.present(self.popup, frame[2], (x, y))
+            if not self._present_child(self.popup, self.card_surface, (x, y), frame[2]):
+                self.fold()
+                return
             if self.popup_rect is None:
                 self.win.u.ShowWindow(self.popup, 4)
             self.popup_rect = x, y, x + self.popup_size[0], y + self.popup_size[1]

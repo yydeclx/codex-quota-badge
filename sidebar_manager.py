@@ -96,8 +96,12 @@ class Manager:
         st.map('TButton',background=[('active','#e3e2df')])
         st.configure('Primary.TButton',background='#30302e',foreground='white');st.map('Primary.TButton',background=[('active','#484844')])
         st.configure('TSpinbox',font=self.font(15),padding=self.px(7),arrowsize=self.px(14),bordercolor='#dce1dd',lightcolor='white',darkcolor='white')
-        st.configure('QuotaAccount.TRadiobutton',font=self.font(13),background='white',foreground=self.INK)
-        st.map('QuotaAccount.TRadiobutton',background=[('active','white')])
+        account_style='QuotaAccount.TRadiobutton'
+        st.layout(account_style,st.layout('Toolbutton'))
+        st.configure(account_style,font=self.font(14),anchor='center',relief='flat',borderwidth=1,
+                     padding=(self.px(12),self.px(9)),background='#f4f3f0',foreground=self.INK)
+        st.map(account_style,background=[('selected','#e6eee8'),('active','#eeede9')],
+               foreground=[('selected','#285b3f')],bordercolor=[('selected','#a9c4b2')])
         shell=tk.Frame(self.root,bg=self.BG,padx=self.px(20),pady=self.px(16));shell.pack(fill='both',expand=True)
         self.nav_frame=tk.Frame(shell,bg=self.BG,width=self.px(148));self.nav_frame.pack(side='left',fill='y',padx=(0,self.px(20)));self.nav_frame.pack_propagate(False)
         title_row=tk.Frame(self.nav_frame,bg=self.BG);title_row.pack(fill='x',padx=self.px(10),pady=(self.px(3),self.px(22)))
@@ -192,8 +196,8 @@ class Manager:
         self.quota_account=tk.StringVar(value=self.config.get('quotaAccount','main'))
         line=self.option(alert,'额度显示账号',('只切换额度展示','不切换请求账号'))
         choices=tk.Frame(line,bg='white');choices.pack(side='right')
-        for value,title in (('main','主账号'),('secondary','副账号')):
-            ttk.Radiobutton(choices,text=title,value=value,variable=self.quota_account,style='QuotaAccount.TRadiobutton').pack(side='left',padx=(self.px(8),0))
+        for value,title in (('main','主账号'),('secondary','号池当前账号')):
+            ttk.Radiobutton(choices,text=title,width=10,value=value,variable=self.quota_account,style='QuotaAccount.TRadiobutton').pack(side='left',padx=(self.px(8),0))
         self.divider(alert)
         self.alert_enabled=tk.BooleanVar(value=self.config.get('quotaAlertEnabled',False))
         self.option(alert,'周额度提醒','剩余额度达到或低于阈值时提醒，每周期同一阈值只提醒一次',self.alert_enabled)
@@ -239,9 +243,6 @@ class Manager:
         display=tk.Frame(weight_row,bg='white');display.pack(side='left',expand=True)
         self.label(display,'显示底栏',14).pack(side='left',padx=(0,self.px(8)))
         Toggle(display,self.composer_display,self.s).pack(side='left')
-        inline_row=tk.Frame(gallery,bg=self.BG);inline_row.pack(fill='x',pady=(0,self.px(8)))
-        self.button(inline_row,'打开内嵌版 Codex',self.open_inline_codex,width=140).pack(side='right')
-        self.label(inline_row,'首次使用内嵌版时，需退出当前 Codex',12,muted=True,wraplength=self.px(225)).pack(side='left')
         grid=tk.Frame(gallery,bg=self.BG);grid.pack(fill='x',pady=(0,self.px(8)))
         for column in range(2):grid.columnconfigure(column,weight=1,uniform='composer')
         for n,(code,title) in enumerate(COMPOSER_STYLES):
@@ -504,27 +505,6 @@ class Manager:
     def start(self):
         subprocess.Popen([r'C:\Program Files\PowerShell\7\pwsh.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(ROOT/'start.ps1')],creationflags=subprocess.CREATE_NO_WINDOW)
         self.message.set('已请求启动，已有实例时不会重复创建')
-    def open_inline_codex(self):
-        if not self.composer_display.get() or not composer_enabled(load_config()):
-            self.message.set('请先开启「显示底栏」并保存');return
-        if getattr(self,'inline_launch',None) is not None:return
-        try:
-            self.inline_launch=subprocess.Popen([r'C:\Program Files\PowerShell\7\pwsh.exe','-NoProfile','-File',
-                str(ROOT/'composer-inline-validation'/'start-inline.ps1'),'-WaitForExit'],
-                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
-        except OSError:
-            self.message.set('无法启动内嵌版');return
-        self.message.set('正在检查内嵌版…');self.root.after(200,self.poll_inline_launch)
-    def poll_inline_launch(self):
-        proc=self.inline_launch
-        if proc.poll() is None:
-            self.root.after(200,self.poll_inline_launch);return
-        stdout,_=proc.communicate();self.inline_launch=None
-        result=stdout.decode('utf-8',errors='replace').strip().splitlines()
-        state=result[-1] if result else ''
-        labels={'WaitingForExit':'请正常退出 Codex，内嵌版会自动打开','AlreadyInline':'内嵌版已在运行',
-                'StartingInline':'已请求打开内嵌版 Codex'}
-        self.message.set(labels.get(state,'内嵌版未启动 · 请检查 Codex 或插件文件'))
     def run(self):self.root.mainloop()
 
 def run_manager(quota=False):

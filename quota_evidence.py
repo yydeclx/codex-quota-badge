@@ -4,6 +4,8 @@
 epoch seconds and an inclusive [since, until] window. Output rows are grouped
 by UTC five-minute bucket and validated account, with ``at`` equal to the
 first consumption completion time and ``start``/``end`` the completion extrema.
+Multi-time buckets include anonymous ``events`` (completion time, weight) pairs
+so consumers need not interpolate work across idle time or quota boundaries.
 Consumption time is timestamp + durationMs/1000 (timestamp when absent).
 Unknown accounts remain None. Consumers MUST check ``complete``: an empty
 partial result is not evidence of zero local usage.
@@ -42,6 +44,7 @@ _BASE_PROVIDERS = frozenset(('openai', 'chatgpt', 'openai-multi'))
 # Do not generalize this to arbitrary providers ending in '-main'.
 _MAIN_PROVIDERS = frozenset(p + '-main' for p in _BASE_PROVIDERS)
 _POOL_PROVIDER = re.compile(r'^(?:openai|chatgpt|openai-multi)-p[0-9a-f]{6}$')
+_POOL_LABEL = re.compile(r'^p[0-9a-f]{6}$')
 _THIRD_PARTY = re.compile(r'^(?:skg|ocx|combo)(?:[0-9]|[/_:\-]|$)', re.I)
 _CACHES = OrderedDict()
 
@@ -128,6 +131,7 @@ class _Request:
     accounts: tuple
     main: bool
     logical: bytes | None = None
+    labels: tuple = ()
 
 
 @dataclass
@@ -141,6 +145,7 @@ class _Cache:
     latest: float | None = None
     floor: float = 0
     gaps: dict = field(default_factory=dict)
+    missing: dict = field(default_factory=dict)
     unlocated: tuple | None = None
     last_at: float | None = None
     points: set = field(default_factory=set)
@@ -180,7 +185,8 @@ def _same_prefix(stream, anchors):
 def _merge(previous, request):
     return _Request(max(request.at, previous.at), max(request.weight, previous.weight),
                     tuple(sorted(set(request.accounts) | set(previous.accounts))),
-                    request.main or previous.main, previous.logical or request.logical)
+                    request.main or previous.main, previous.logical or request.logical,
+                    tuple(sorted(set(request.labels) | set(previous.labels))))
 
 
 def _gap(cache, lower, upper, category):
@@ -225,21 +231,43 @@ def _ingest(cache, raw):
         cache.last_at = at
         if not _official(row):
             return
+        identity = row.get('requestId')
+        key = (_digest(b'request\0' + identity.encode('utf-8'))
+               if isinstance(identity, str) and identity else None)
         weight = _weight(row)
         if weight is None:
-            _gap(cache, at, at, 'missing-usage')
+            if key is None:
+                _gap(cache, at, at, 'missing-usage')
+            elif key not in cache.records:
+                previous = cache.missing.get(key, (at, at, 'missing-usage'))
+                cache.missing[key] = (min(previous[0], at), max(previous[1], at), 'missing-usage')
             return
         if weight <= 0:
-            return  # Status alone is not billing evidence; attempts are not additive.
-        identity = row.get('requestId')
-        if not isinstance(identity, str) or not identity:
+            usage = row.get('usage') or {}
+            measured = (_number(usage.get('totalTokens')) is not None
+                        or _number(row.get('totalTokens')) is not None
+                        or all(_number(usage.get(name)) is not None
+                               for name in ('inputTokens','outputTokens','cachedInputTokens')))
+            if not measured or key is None:
+                return  # A failed status alone cannot repair earlier missing usage.
+        if key is not None:
+            cache.missing.pop(key, None)
+        if key is None:
             raise ValueError  # Without a stable ID we cannot safely deduplicate.
         accounts = tuple(sorted({row[k] for k in _ACCOUNT_FIELDS
                                  if isinstance(row.get(k), str) and 0 < len(row[k]) <= 512}))
         logical = row.get('logicalRequestId')
         logical = _digest(b'logical\0' + logical.encode('utf-8')) if isinstance(logical, str) and logical else None
-        request = _Request(at, weight, accounts, row.get('provider') in _MAIN_PROVIDERS, logical)
-        key = _digest(b'request\0' + identity.encode('utf-8'))
+        labels = set()
+        if _POOL_PROVIDER.fullmatch(row['provider']):
+            labels.add(row['provider'].rsplit('-', 1)[-1])
+        label = row.get('accountLogLabel')
+        if label is not None:
+            # Retain only the documented anonymous label, never arbitrary text.
+            labels.add(label if isinstance(label, str) and
+                       (label == 'main' or _POOL_LABEL.fullmatch(label)) else '?')
+        request = _Request(at, weight, accounts, row.get('provider') in _MAIN_PROVIDERS,
+                           logical, tuple(sorted(labels)))
         previous = cache.records.get(key)
         if previous is not None:
             # Repeated snapshots/attempt rows describe ONE request, not new spend.
@@ -267,13 +295,18 @@ def _prune(cache):
     if len(records) > _MAX_RECORDS:
         cache.floor = max(cache.floor, math.nextafter(records[-_MAX_RECORDS - 1][1].at, math.inf))
         records = [(k, r) for k, r in records if r.at >= cache.floor]
-    buckets = sorted({(int(r.at // _BUCKET), r.accounts, r.main) for _, r in records})
+    buckets = sorted({(int(r.at // _BUCKET), r.accounts, r.main, r.labels) for _, r in records})
     if len(buckets) > _MAX_BUCKETS:
         # Drop entire boundary time buckets, including ties across accounts, so
         # the coverage start never claims a partially retained bucket is complete.
         cache.floor = max(cache.floor, (buckets[-_MAX_BUCKETS - 1][0] + 1) * _BUCKET)
         records = [(k, r) for k, r in records if r.at >= cache.floor]
     cache.records = dict(records)
+    missing = sorted(((key, gap) for key, gap in cache.missing.items()
+                      if gap[1] >= cache.floor), key=lambda item: item[1][1])
+    if len(missing) > _MAX_RECORDS:
+        cache.floor = max(cache.floor, math.nextafter(missing[-_MAX_RECORDS-1][1][1], math.inf))
+    cache.missing = {key: gap for key, gap in missing if gap[1] >= cache.floor}
     gaps = sorted((gap for gap in cache.gaps.values() if gap[1] >= cache.floor), key=lambda gap: gap[1])
     if len(gaps) > _MAX_BUCKETS:
         cache.floor = max(cache.floor, math.nextafter(gaps[-_MAX_BUCKETS - 1][1], math.inf))
@@ -358,12 +391,38 @@ def _scan(path, cache, signature, deadline):
         return cache
 
 
-def _account(request, allowed):
+def account_label_map(accounts):
+    """Mirror OpenCodex's durable logLabel (or documented ID-hash fallback).
+
+    Build from all configured members, never the current UI selection. Label
+    collisions stay unresolved even if a query only allows one of the members.
+    """
+    candidates = {'main': {'__main__'}}
+    for row in accounts:
+        if not isinstance(row, dict) or row.get('isMain') is not False:
+            continue
+        ident = row.get('id')
+        if not isinstance(ident, str) or not 0 < len(ident) <= 512:
+            continue
+        label = row.get('logLabel')
+        if not isinstance(label, str) or not _POOL_LABEL.fullmatch(label):
+            label = 'p' + hashlib.sha256(ident.encode()).hexdigest()[:6]
+        candidates.setdefault(label, set()).add(ident)
+    return {label: next(iter(ids)) if len(ids) == 1 else None
+            for label, ids in candidates.items()}
+
+
+def _account(request, allowed, labels):
     # Evidence conflicts are unresolved even if only one candidate is currently
     # in the whitelist. A changing UI selection cannot disambiguate billing.
     candidates = set(request.accounts)
     if request.main:
         candidates.add('__main__')
+    for label in request.labels:
+        value = '__main__' if label == 'main' else labels.get(label)
+        if not isinstance(value, str) or not value:
+            return None
+        candidates.add(value)
     if len(candidates) == 1:
         value = next(iter(candidates))
         if value in allowed:
@@ -371,7 +430,7 @@ def _account(request, allowed):
     return None
 
 
-def collect_requests(home, since, until, account_ids):
+def collect_requests(home, since, until, account_ids, *, account_labels=None):
     """Return safe usage metadata; ``home`` is the .opencodex directory itself.
 
     ``start`` is the earliest retained continuous coverage timestamp, advanced
@@ -380,6 +439,8 @@ def collect_requests(home, since, until, account_ids):
     ``end`` echoes until (seconds). ``error`` is a
     fixed safe category, never an exception, filename, request ID or log text.
     Bare official provider names and unmapped pool labels have account=None.
+    Unresolved account hints are marked so they cannot become unscoped native
+    evidence. Optional account_labels comes from account_label_map(config rows).
     Partial reads can resume on subsequent calls; window/whitelist changes use
     the retained data without destructive filtering. No fixed percentage is used.
     """
@@ -394,6 +455,7 @@ def collect_requests(home, since, until, account_ids):
         result['error'] = 'invalid-accounts'
         return result
     allowed = {item for item in account_ids if isinstance(item, str) and 0 < len(item) <= 512}
+    labels = account_labels if isinstance(account_labels, dict) else {}
     try:
         path = Path(home) / 'usage.jsonl'
         key = os.path.normcase(os.path.abspath(path.parent))
@@ -409,9 +471,10 @@ def collect_requests(home, since, until, account_ids):
         result['error'] = 'unavailable'
         return result
     coverage = max(cache.first, cache.floor) if cache.first is not None else None
+    gaps = [*cache.gaps.values(), *cache.missing.values()]
     damage = None
     if coverage is not None:
-        relevant = [gap for gap in cache.gaps.values() if gap[0] <= end and gap[1] >= coverage]
+        relevant = [gap for gap in gaps if gap[0] <= end and gap[1] >= coverage]
         if relevant:
             last_gap = max(relevant, key=lambda gap: gap[1])
             points = sorted(cache.points)
@@ -422,15 +485,15 @@ def collect_requests(home, since, until, account_ids):
                 damage = last_gap[2]
     if cache.unlocated is not None and cache.unlocated[0] <= end:
         damage = cache.unlocated[1]
-    if coverage is None and cache.gaps:
-        damage = next(iter(cache.gaps.values()))[2]
+    if coverage is None and gaps:
+        damage = gaps[0][2]
     # Keep historical complete spans, not only the suffix after the last gap.
     # A later missing-usage row must not erase earlier calibration evidence.
     ranges=[]
     if cache.eof and cache.first is not None:
         cursor=max(cache.first,cache.floor,start)
         safe_end=min(end,math.nextafter(cache.unlocated[0],-math.inf)) if cache.unlocated else end
-        for lower,upper,_ in sorted(cache.gaps.values()):
+        for lower,upper,_ in sorted(gaps):
             if upper<cursor or lower>safe_end:continue
             if lower>cursor:ranges.append([cursor,math.nextafter(lower,-math.inf)])
             cursor=max(cursor,math.nextafter(upper,math.inf))
@@ -452,23 +515,35 @@ def collect_requests(home, since, until, account_ids):
         logical_requests[identity] = _merge(previous, request) if previous is not None else request
     grouped = {}
     for request in logical_requests.values():
-        if not start <= request.at <= end:
+        if not start <= request.at <= end or request.weight <= 0:
             continue
-        account = _account(request, allowed)
-        key = (int(request.at // _BUCKET), account)
+        account = _account(request, allowed, labels)
+        hinted = bool(account is None and (request.accounts or request.main or request.labels))
+        key = (int(request.at // _BUCKET), account, hinted)
         row = grouped.get(key)
         if row is None:
             grouped[key] = {'at': request.at, 'weight': request.weight, 'account': account,
-                            'start': request.at, 'end': request.at}
+                            'start': request.at, 'end': request.at,
+                            '_events': {request.at: request.weight}}
+            if hinted:
+                grouped[key]['accountHint'] = True
         else:
             weight = row['weight'] + request.weight
             if not math.isfinite(weight):
                 result['complete'] = False
                 result['coverageComplete'] = False
+                result['coverageRanges'] = []
                 error = 'invalid-record'
                 continue
             row.update(at=min(row['at'], request.at), start=min(row['start'], request.at),
                        end=max(row['end'], request.at), weight=weight)
+            row['_events'][request.at] = row['_events'].get(request.at, 0) + request.weight
+    for row in grouped.values():
+        events = row.pop('_events')
+        # Preserve exact completion times inside a bucket. Linear interpolation
+        # otherwise invents work in idle intervals and moves usage across drops.
+        if len(events) > 1:
+            row['events'] = sorted(events.items())
     result['requests'] = sorted(grouped.values(), key=lambda row: (row['at'], row['account'] or ''))
     if error:
         result['error'] = error

@@ -24,7 +24,7 @@ def sample_view():
                   stream_ms=2710, first='4.73s')
     turns = [dict(id=str(i), title=f'11/24 18:{i:02} · 已完成', detail='输出 1.2k · 57 tok/s',
                   metrics=[('输入 Token', '32,212')]) for i in range(7)]
-    return dict(session='sample', title='测试会话', turn_id='0', turn_state='completed',
+    return dict(session='sample', summary_speed='57 tok/s', title='测试会话', turn_id='0', turn_state='completed',
                 turns=turns, turns_count=len(turns),
                 metrics=summary_metrics(current, total, {}, timing, 570000, 182107))
 
@@ -47,7 +47,7 @@ class InlineBrowserTest(unittest.TestCase):
         self.page.set_content('''<!doctype html><style>body{margin:0}#frame{position:absolute;
             bottom:44px;left:50%;width:256px;margin-left:-128px}</style><div id="frame"><div id="slot"></div></div>
             <button id="outside" type="button">outside</button>''')
-        self.page.add_script_tag(path=HERE / 'legacy-widget.js')
+        self.page.add_script_tag(path=HERE / 'legacy-widget.mjs')
         self.page.evaluate('''() => {window.inlineUsage = mountInlineUsage(document.body,
             {resolveSlot:()=>document.querySelector('#slot')});inlineUsage.setContext({id:'sample'});}''')
         self.view = sample_view()
@@ -137,12 +137,12 @@ class InlineBrowserTest(unittest.TestCase):
         self.appearance(composerStyle='english', activityEnabled=False)
         self.assertTrue(self.dot.is_hidden())
         self.page.evaluate("inlineUsage.setContext({id:'sample',starting:true})")
-        self.assertIn('Thinking · Ctx 32% · Cache 87.3%', self.label.inner_text())
+        self.assertTrue(self.label.inner_text().startswith('57 tok/s'))
         self.appearance(composerStyle='english')
         self.assertEqual(self.dot.get_attribute('data-state'), 'active')
         self.update({**self.view, 'turn_id': 'estimate', 'turn_state': 'active',
                      'metrics': {**self.view['metrics'], 'speed': '约 63 tok/s'}})
-        self.assertTrue(self.label.inner_text().startswith('~63 tok/s'))
+        self.assertTrue(self.label.inner_text().startswith('57 tok/s'))
         self.update({**self.view, 'turn_id': 'new', 'turn_state': 'active', 'dot_state': 'active',
                      'metrics': {**self.view['metrics'], 'speed': '63 tok/s'}})
         self.assertTrue(self.label.inner_text().startswith('63 tok/s'))
@@ -161,6 +161,19 @@ class InlineBrowserTest(unittest.TestCase):
         self.assertEqual(self.pill.count(), 0)
         self.page.evaluate('inlineUsage.setEnabled(true)')
         self.assertEqual(self.pill.count(), 1)
+
+    def test_open_card_and_pill_switch_from_current_to_previous_together(self):
+        self.pill.click()
+        self.render_card()
+        kpi = self.popup.locator('[data-speed-kpi]')
+        self.assertIn('56.8', kpi.inner_text())
+        self.page.evaluate("inlineUsage.setContext({id:'sample',starting:true})")
+        self.assertTrue(self.label.inner_text().startswith('57'))
+        self.assertIn('上一轮输出速度', kpi.inner_text())
+        self.assertNotIn('56.8', kpi.inner_text())
+        self.update({'session': 'sample', 'usage_loading': True})
+        self.assertTrue(self.label.inner_text().startswith('—'))
+        self.assertEqual(kpi.locator('strong').inner_text(), '—')
 
     def test_card_alignment_navigation_and_keyboard(self):
         self.pill.hover()
@@ -258,20 +271,36 @@ class InlineBrowserTest(unittest.TestCase):
         }''')
         self.appearance(composerStyle='english')
         self.assertTrue(self.pill.is_hidden())
+        self.update({'session': 'sample', 'usage_loading': True})
+        self.assertTrue(self.pill.is_hidden())
         self.update({'session': 'sample', 'summary_speed': '53 tok/s', 'usage_loading': True})
         self.assertTrue(self.pill.is_hidden())
         self.update(self.view)
         self.assertTrue(self.pill.is_visible())
         self.assertEqual(self.label.inner_text(), '57 tok/s · Ctx 32% · Cache 87.3%')
 
-    def test_live_estimate_and_expired_detail(self):
+    def test_cold_active_turn_does_not_wait_for_idle_first_paint(self):
+        self.page.evaluate("inlineUsage.setContext({id:'active-fixture'})")
+        self.assertTrue(self.pill.is_hidden())
+        active = dict(session='active-fixture', turn_state='active', turn_id='turn', usage_loading=True)
+        self.update(active)
+        self.assertTrue(self.pill.is_visible())
+        self.assertTrue(self.label.inner_text().startswith('—'))
+        self.update({**active, 'summary_speed': '41 tok/s'})
+        self.assertTrue(self.label.inner_text().startswith('41 tok/s'))
+
+    def test_missing_live_speed_and_expired_detail(self):
         for final_state in ('aborted', 'failed', 'completed'):
             with self.subTest(final_state=final_state):
                 self.page.evaluate("inlineUsage.setContext({id:'other'});inlineUsage.setContext({id:'sample',starting:true})")
                 active = {**self.view, 'turn_id': 'active', 'turn_state': 'active',
                           'metrics': {**self.view['metrics'], 'speed': '约 63 tok/s'}}
                 self.update(active)
-                self.assertTrue(self.label.inner_text().startswith('约 63 tok/s'))
+                self.assertTrue(self.label.inner_text().startswith('57 tok/s'))
+                self.update({**active, 'metrics': {**active['metrics'], 'speed': '73 tok/s'}})
+                self.assertTrue(self.label.inner_text().startswith('73 tok/s'))
+                self.update({**active, 'summary_speed': '—', 'metrics': {**active['metrics'], 'speed': '—'}})
+                self.assertTrue(self.label.inner_text().startswith('—'))
                 self.page.evaluate("inlineUsage.setContext({id:'sample'})")
                 self.update({**active, 'turn_state': final_state,
                              'metrics': {**active['metrics'], 'speed': '57 tok/s', 'speed_label': '上次输出速度'}})
@@ -315,7 +344,7 @@ class InlineBrowserTest(unittest.TestCase):
               isThreadHistoryLoading: false, renderComposer: () => null}}};
           }
         }''', ids)
-        adapter = (HERE / 'codex-host.js').read_text(encoding='utf-8-sig')
+        adapter = (HERE / 'codex-host.mjs').read_text(encoding='utf-8-sig')
         guard = "location.protocol !== 'app:' || location.host !== '-' || !document.body"
         self.assertEqual(adapter.count(guard), 1)
         self.page.add_script_tag(content=adapter.replace(guard, '!document.body', 1))
@@ -326,7 +355,37 @@ class InlineBrowserTest(unittest.TestCase):
         self.assertEqual(status()['geometry']['centerOffset'], 0)
         self.page.evaluate('v=>window.__codexInlineUsageTest.setView(v)', {**self.view, 'session': ids[0]})
         self.assertIn('87.3%', self.label.inner_text())
+        # A restored chat may render its footer through a portal and switch to
+        # a compact toolbar without the old growing model group.
+        self.page.evaluate("""() => {
+            document.querySelector('#left').removeAttribute('data-app-shell-active-page');
+            const right=document.querySelector('#left .trailing');
+            right.firstElementChild.replaceWith(...right.firstElementChild.children);
+        }""")
+        self.page.wait_for_function("document.querySelector('#left [data-composer-body] > [data-codex-inline-slot] .inline-pill')")
+        self.assertEqual(status()['id'], ids[0])
+        self.assertEqual(self.page.locator('.inline-pill').count(), 1)
         before = status()['generation']
+        for attribute in ('inert', 'aria-hidden'):
+            self.page.evaluate("""async attr => {
+                const pane = document.querySelector('#left');
+                window.originalPill = pane.querySelector('.inline-pill');
+                pane.setAttribute(attr, 'true');
+                const dialog = document.createElement('dialog');
+                document.body.append(dialog);
+                dialog.showModal();
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            }""", attribute)
+            self.assertTrue(self.page.evaluate("originalPill === document.querySelector('#left .inline-pill')"))
+            self.assertEqual(status()['generation'], before)
+            self.assertEqual(status()['id'], ids[0])
+            self.page.evaluate("""async attr => {
+                document.querySelector('dialog').remove();
+                document.querySelector('#left').removeAttribute(attr);
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            }""", attribute)
+            self.assertEqual(status()['generation'], before)
+            self.assertIn('87.3%', self.label.inner_text())
         self.page.evaluate('''id=>{const body=document.querySelector('#left [data-composer-body]');
           const first=body['__reactFiber$fixture'];
           const parent=first.return, current=parent.return, updated={stateNode:current.stateNode};

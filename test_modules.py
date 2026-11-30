@@ -168,7 +168,7 @@ class ModuleTests(unittest.TestCase):
         validate_config(config)
     def test_speed_and_retry_privacy(self):
         with tempfile.TemporaryDirectory() as folder:
-            p=Path(folder)/'usage.jsonl';row={'provider':'SKG','timestamp':100000,'status':200,'durationMs':3000,'firstOutputMs':1000,'usage':{'outputTokens':120},'servedModel':'gpt-test','attempts':[{'sendCount':2}],'body':'PRIVATE'}
+            p=Path(folder)/'usage.jsonl';row={'provider':'SKG','timestamp':100000,'status':200,'durationMs':3000,'firstOutputMs':1000,'lastOutputMs':3000,'usageStatus':'reported','usage':{'outputTokens':120},'servedModel':'gpt-test','attempts':[{'sendCount':2}],'body':'PRIVATE'}
             p.write_text(json.dumps(row)+'\n',encoding='utf-8');t=Telemetry(p);t._records();r=t.rows['SKG'][0]
             self.assertEqual(r['decodeTokPerSecond'],60);self.assertEqual(r['retries'],1);self.assertNotIn('PRIVATE',json.dumps(r))
             row['durationMs']=1500;p.write_text(json.dumps(row)+'\n',encoding='utf-8');t._records();self.assertNotIn('decodeTokPerSecond',t.rows['SKG'][0])

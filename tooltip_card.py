@@ -136,7 +136,7 @@ def tabular_text(draw,position,value,font,fill):
     return sum(advances)
 
 @raster_cache
-def render_usage_card(scale,title,today,month,notes=(),week=None,trend=None,recent=None,speed=None,previous_speed=None,hover_day=None,activity_status=None,status_running=False,status_completed=False,status_level=1.0,live_first=None,live_output=None):
+def render_usage_card(scale,title,today,month,notes=(),week=None,trend=None,recent=None,speed=None,previous_speed=None,hover_day=None,activity_status=None,status_running=False,status_completed=False,status_level=1.0,live_first=None,live_output=None,previous_output=False):
     """Measured compact hierarchy: two totals, daily detail, exception-only notes."""
     ss=scale*3;p=lambda v:round(v*ss)
     width=240;ink=(42,42,40,255);muted=(123,122,119,255)
@@ -162,7 +162,7 @@ def render_usage_card(scale,title,today,month,notes=(),week=None,trend=None,rece
     chart_top=detail_end+8
     if trend:detail_end+=87
     speed_top=detail_end+11
-    has_speed_row=bool(speed or previous_speed or activity_status)
+    has_speed_row=bool(speed or previous_speed or activity_status or live_output)
     if has_speed_row:detail_end+=45
     recent_top=detail_end+7
     if recent:detail_end+=21
@@ -216,10 +216,10 @@ def render_usage_card(scale,title,today,month,notes=(),week=None,trend=None,rece
     if has_speed_row:
         parts=(speed or '').split(' · ')
         first=next((v.removeprefix('首字 ') for v in parts if v.startswith('首字 ')),'—')
-        output=next((v.removeprefix('输出') for v in parts if v.startswith('输出')),'—')
+        output=next((v.removeprefix('输出').strip() for v in parts if v.startswith('输出')),'—')
         if activity_status:
             first=live_first or {'waiting':'等待响应…','output':'已收到内容','running':'会话运行中'}.get(activity_status,'—')
-            output=live_output or ('接收中…' if activity_status=='output' else '—')
+        if live_output is not None:output=live_output
         d.line((p(18),p(speed_top-3),p(width-18),p(speed_top-3)),fill=(231,230,227,255),width=max(1,p(.5)))
         # Use three measured columns. Fixed x positions made the third value
         # overflow when the card width changed or a long speed was rendered.
@@ -230,7 +230,7 @@ def render_usage_card(scale,title,today,month,notes=(),week=None,trend=None,rece
         left=18; right=width-18; col_width=(right-left)/3
         label_font=ui_font('C:/Windows/Fonts/msyh.ttc',p(9))
         value_font=ui_font('C:/Windows/Fonts/msyhbd.ttc',p(10))
-        for i,(label,value) in enumerate((('首字等待',first),('输出速度',output),('上一轮速度',previous))):
+        for i,(label,value) in enumerate((('首字等待',first),('上次输出' if previous_output else '输出速度',output),('再上一条' if previous_output else '上一轮速度',previous))):
             center=left+col_width*(i+.5)
             text(center,speed_top+3,label,font=label_font,anchor='mt')
             value_y=speed_top+18

@@ -262,38 +262,29 @@ def _account_quota_window(source, percent_key, reset_key, now):
     return {'remaining': _bounded_percent(used), 'resetsAt': reset}
 
 
-def fetch_quota(account='main'):
-    """Read exactly the role selected by config quotaAccount ('main'/'secondary').
+def selected_pool_account(root):
+    config = _quota_cache_json(root / 'config.json')
+    ident = config.get('activeCodexAccountId')
+    accounts = config.get('codexAccounts')
+    if (not isinstance(accounts, list) or not isinstance(ident, str)
+            or not ident.strip() or ident.startswith('__')):
+        raise ValueError('No pool account selected')
+    matches = [row for row in accounts if isinstance(row, dict) and row.get('id') == ident]
+    if len(matches) != 1 or matches[0].get('isMain') is not False:
+        raise ValueError('Selected pool account unavailable')
+    return matches[0]
 
-    Prefer the authenticated local gateway's explicit account observation, with
-    bounded refresh/backoff; never select a current-account or pool aggregate.
-    Fallback cache age is measured using its own updatedAt,
-    never file mtime or read time. Errors leave recovery/stale UI to the caller.
-    quotaAccountKey is for AccountQuotaHistory.select, not a display identity.
-    Main uses a fixed role fingerprint: without a safe identity-bound snapshot
-    it cannot distinguish replacing the native main login. Secondary fingerprints
-    follow configured IDs; changing a credential behind the same ID is likewise
-    not detectable from this cache. No credentials or email fields are consulted.
-    """
+
+def fetch_quota(account='main'):
+    """Read main or the currently selected pool member, keyed by its stable ID."""
     if not isinstance(account, str) or account not in ('main', 'secondary'):
         raise ValueError('quotaAccount must be main or secondary')
     root = Path(os.environ.get('OPENCODEX_HOME') or Path.home() / '.opencodex')
     selected_id, plan = '__main__', None
     if account == 'secondary':
-        config = _quota_cache_json(root / 'config.json')
-        accounts = config.get('codexAccounts')
-        if not isinstance(accounts, list):
-            raise ValueError('Configured secondary account unavailable')
-        # Do not choose by ordering, active route, plan, or which cache is fresh.
-        candidates = [row for row in accounts if isinstance(row, dict)
-                      and row.get('isMain') is False]
-        if len(candidates) != 1:
-            raise ValueError('Configured secondary account missing or ambiguous')
-        selected_id = candidates[0].get('id')
-        if (not isinstance(selected_id, str) or not selected_id.strip()
-                or selected_id.startswith('__')):
-            raise ValueError('Invalid configured secondary account')
-        candidate_plan = candidates[0].get('plan')
+        member = selected_pool_account(root)
+        selected_id = member['id']
+        candidate_plan = member.get('plan')
         # Only publish known plan labels, never arbitrary configuration text.
         if candidate_plan in ('free', 'plus', 'pro', 'prolite', 'team', 'business',
                               'enterprise', 'edu'):

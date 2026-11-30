@@ -16,6 +16,7 @@
     "font_fallback.py",
     "sidebar_data.py",
     "sidebar_details.py",
+    "runtime_health.py",
     "sidebar_manager.py",
     "sidebar_modules.py",
     "sidebar_options.py",
@@ -33,6 +34,9 @@
     "sidebar_maintenance.py",
     "sidebar_supervisor.py",
     "reset_signals.py",
+    "gateway_delta.py",
+    "gateway_patch.py",
+    "gateway-patches/ocx-2.100.10-reported-only.ocxpatch",
     "update_client.py",
     "update_prompt.py",
     "mac_sidebar.py",
@@ -57,16 +61,20 @@
     "codex-monochrome.ico",
     "codex-original.ico",
     "composer-inline-validation/start-inline.ps1",
+    "composer-inline-validation/install-codex-entry.ps1",
+    "composer-inline-validation/inline-supervisor.ps1",
     "composer-inline-validation/launch.py",
     "composer-inline-validation/devtools_pipe.py",
     "composer-inline-validation/usage_bridge.py",
-    "composer-inline-validation/legacy-widget.js",
-    "composer-inline-validation/codex-host.js"
+    "composer-inline-validation/legacy-widget.mjs",
+    "composer-inline-validation/codex-host.mjs"
   ],
   "preservedFiles": [
     "sidebar-config.json",
     "window-mode.json",
     "update-config.json",
+    "gateway-patch-config.json",
+    "gateway-patch-status.json",
     "quota-history.json",
     "quota-alert-state.json",
     "connection-history.json",
@@ -76,7 +84,7 @@
     "sidebar-status.json",
     "update-status.json"
   ],
-  "version": "2.0.0",
+  "version": "2.0.1",
   "directories": [
     ".codex-plugin",
     "skills"

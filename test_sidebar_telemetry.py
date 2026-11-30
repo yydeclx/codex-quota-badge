@@ -50,7 +50,7 @@ class TelemetryTests(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'usage.jsonl'
-            entries=[{'provider':'SKG',**self.row(timestamp=at,firstOutputMs=500,decodeTokPerSecond=40)} for at in (100000,200000)]
+            entries=[{'provider':'SKG',**self.row(timestamp=at,firstOutputMs=500,lastOutputMs=2500,usageStatus="reported",usage={"outputTokens":80})} for at in (100000,200000)]
             path.write_text(''.join(json.dumps(r)+'\n' for r in entries),encoding='utf-8')
             t=Telemetry(path);t._records()
             with patch('sidebar_telemetry.time.monotonic',return_value=t.records_at+120):
@@ -59,6 +59,20 @@ class TelemetryTests(unittest.TestCase):
             path.unlink();self.assertFalse(t._records())
             self.assertEqual(t.view('SKG')['latest']['timestamp'],200000)
             self.assertIsNone(t.view('absent')['latest'])
+
+    def test_estimates_and_incomplete_windows_do_not_supply_completed_speed(self):
+        base=self.row(firstOutputMs=200,lastOutputMs=1200,usageStatus='reported',
+                      usage={'outputTokens':30},decodeTokPerSecond=999,provider='SKG')
+        cases=[{'usageStatus':'estimated'}, {'usageStatus':None}, {'lastOutputMs':None},
+               {'usage':{'outputTokens':30,'estimated':True}}, {'estimated':True}]
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'usage.jsonl'
+            rows=[base]+[{**base, **change,'timestamp':base['timestamp']+i+1} for i,change in enumerate(cases)]
+            path.write_text(''.join(json.dumps(row)+'\n' for row in rows),encoding='utf-8')
+            telemetry=Telemetry(path);telemetry._records()
+            self.assertEqual(telemetry.view('SKG')['previous']['decodeTokPerSecond'],30)
+            for row in telemetry.rows['SKG'][1:]:
+                self.assertNotIn('decodeTokPerSecond',row)
 
     def test_local_days_and_provider_merge(self):
         now=dt.datetime.now().astimezone();end=(int(now.timestamp())//3600+1)*3600
