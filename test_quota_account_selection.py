@@ -55,6 +55,53 @@ class QuotaAccountSelectionTests(unittest.TestCase):
         self.assertIsNone(main['planType'])
         self.assertEqual(main['quotaScope'], 'selected-account')
 
+    def test_follow_manual_login_pool_and_login_again_without_changing_settings(self):
+        for target, role, remaining in (('__main__','main',63),
+                                         ('secondary-fixture-A','secondary',50),
+                                         ('__main__','main',63)):
+            self.config.update(activeCodexAccountId=target, activeCodexAccountPinned=target)
+            self.save()
+            settings=(self.root/'config.json').read_bytes()
+            resolved=quota.fetch_quota('auto')
+            self.assertEqual(resolved,quota.fetch_quota(role))
+            self.assertEqual(resolved['remaining'],remaining)
+            self.assertEqual((self.root/'config.json').read_bytes(),settings)
+            self.assertNotIn(target,json.dumps(resolved))
+
+    def test_auto_does_not_borrow_a_balance_on_invalid_or_unconfirmed_selection(self):
+        original=copy.deepcopy(self.config)
+        for target in (None,'','__pool__','removed',False):
+            self.config={**original,'activeCodexAccountId':target}
+            self.save()
+            with self.assertRaises(ValueError):quota.fetch_quota('auto')
+        self.config={**original,'activeCodexAccountPinned':'__main__'}
+        self.save()
+        with self.assertRaises(ValueError):quota.fetch_quota('auto')
+        self.config={'activeCodexAccountId':'__main__','codexAccounts':[{'id':'__main__','isMain':False}]}
+        self.save()
+        with self.assertRaises(ValueError):quota.fetch_quota('auto')
+        self.config={'codexAccounts':[]}
+        self.save()
+        self.assertEqual(quota.fetch_quota('auto'),quota.fetch_quota('main'))
+
+    def test_auto_selected_row_missing_does_not_reuse_another_member_or_login(self):
+        for selected in ('__main__','secondary-fixture-A'):
+            self.config['activeCodexAccountId']=selected
+            old=self.cache['quotas'].pop(selected)
+            self.save()
+            with self.assertRaisesRegex(ValueError,'Selected account quota unavailable'):
+                quota.fetch_quota('auto')
+            self.cache['quotas'][selected]=old
+
+    def test_newest_complete_same_account_snapshot_wins_within_live_throttle(self):
+        older={**self.observation(77),'updatedAt':self.NOW-180}
+        with patch.object(quota,'_live_account_quota',return_value=older):
+            self.assertEqual(quota.fetch_quota('auto')['remaining'],50)
+            row=self.cache['quotas'][self.config['activeCodexAccountId']]
+            row.update(weeklyResetAt=self.NOW)
+            self.save()
+            self.assertEqual(quota.fetch_quota('auto')['remaining'],23)
+
     def test_stale_main_uses_only_new_identity_and_window_matched_native_sample(self):
         self.cache['mainPolicyQuota']={'identityKey':'a'*64}
         self.cache['quotas']['__main__']['updatedAt']=(self.NOW-2000)*1000

@@ -17,7 +17,7 @@ class ManagerSaveTests(unittest.TestCase):
         m.config=sample_config();m.rows=[(Mock(get=Mock(return_value=True)),Mock(get=Mock(return_value=4)))]
         values={'realtime_metrics_enabled':mode,'compact_mode':False,'alert_enabled':False,
                 'alert_threshold':20,'activity_enabled':True,'style':'10','quota_style':'01',
-                'bottom':87,'horizontal':0,'gap':0,'refresh':60,'autostart':True}
+                'top':3,'horizontal':0,'gap':0,'refresh':60,'autostart':True}
         for name,value in values.items():setattr(m,name,Mock(get=Mock(return_value=value)))
         m.ready=True;m.edit_revision=2;m.dirty=True
         m.root=Mock();m.message=Mock();m.save_button=Mock()
@@ -67,27 +67,28 @@ def native_settings_check():
     from sidebar_data import load_config,validate_config
     from sidebar_plugin import SidebarPlugin
     from native_badge import Win
-    w=Win();host=w.u.CreateWindowExW(0x08000080,'STATIC','Sidebar settings test',0x90000000,-20000,-20000,900,650,None,None,w.instance,None)
+    w=Win();host=w.u.CreateWindowExW(0x08000080,'STATIC','Sidebar settings test',0x90000000,-20000,-20000,2200,650,None,None,w.instance,None)
     b=SidebarPlugin(host)
     try:
      original=copy.deepcopy(b.config)
      for gap in (-10,-4,0,7,30):
       for i in b.config['items']:i['gapAfter']=gap
-      for bottom in (45,87,180):
-       b.config['bottomOffset']=bottom;b.geometry=None;b.layout()
-       count=len(b.items)
-       assert b.geometry[3]==round((sum(b.item_height(i) for i in b.items)+(count-1)*gap)*b.scale)
-       assert b.row_top(2)==sum(b.item_height(i) for i in b.items[:2])+2*gap
+      for top in (0,3,6):
+       b.config['topOffset']=top;b.geometry=None;b.layout()
+       assert b.geometry[1]==round(top*b.scale)
+       assert b.geometry[3]==round(30*b.scale)
+       for left,right in zip(b.bar.cells,b.bar.cells[1:]):
+        assert abs(right[1]-left[2]-gap*b.scale)<=1
      for i in b.config['items']:i['enabled']=False
      validate_config(b.config);b.layout();b.heartbeat();b.poll_hover();assert not w.u.IsWindowVisible(b.hwnd)
      b.config=original;b.layout();assert w.u.IsWindowVisible(b.hwnd)
-     print('spacing, bottom offset, all hidden and restored: PASS')
+     print('spacing, top offset, all hidden and restored: PASS')
     finally:b.close();w.u.DestroyWindow(host)
     canvas=Image.new('RGB',(680,600),'#f3f2f0');draw=ImageDraw.Draw(canvas)
     for n,code in enumerate(STYLES):
      x=n%5*136;y=n//5*300;draw.text((x+10,y+5),code,fill='black')
      for k,value in enumerate(('736M','128B','9999B')):
-      canvas.paste(preview(code,2,value), (x+30,y+25+k*85))
+      canvas.paste(preview(code,2,value), (x+6,y+25+k*85))
      for scale in (1,1.25,1.5,2,3):
       for value in ('736M','128B','9999B','—','0'):preview(code,scale,value)
     canvas.save('styles-actual-check.png')

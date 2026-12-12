@@ -84,14 +84,14 @@ class ContextMenu:
             for item in self.config['items']:
                 button(item['id'],item['label'],lambda i=item['id']:self.toggle(i),checked=item.get('enabled',True))
         else:
-            button('manager','侧栏管理',lambda:self.finish('manager'),bold=True)
+            button('manager','顶栏管理',lambda:self.finish('manager'),bold=True)
             button('refresh','刷新数据',lambda:self.finish('refresh'))
             button('modules','展示模块    ›',lambda:self.switch_page(True))
             items=self.config['items'];index=next((n for n,i in enumerate(items) if i['id']==self.selected),None)
             if index is not None:
                 divider()
-                if index>0:button('up','上移',lambda:self.move(-1))
-                if index<len(items)-1:button('down','下移',lambda:self.move(1))
+                if index>0:button('up','左移',lambda:self.move(-1))
+                if index<len(items)-1:button('down','右移',lambda:self.move(1))
             divider()
             button('exit','退出插件',lambda:self.finish('exit'))
     def switch_page(self,modules):

@@ -111,7 +111,7 @@ class Details:
     def __init__(self,section='tasks_running',provider='openai'):
         from native_badge import Win
         from manager_icons import prepare_identity,set_window_icons
-        self.win=Win();prepare_identity();self.root=tk.Tk();self.root.withdraw();self.root.title('侧栏 · 状态中心')
+        self.win=Win();prepare_identity();self.root=tk.Tk();self.root.withdraw();self.root.title('顶栏 · 状态中心')
         self.root.iconbitmap(str(ROOT/'codex-monochrome.ico'));self.root.update_idletasks()
         self.s=(self.win.u.GetDpiForWindow(self.root.winfo_id()) or 96)/96
         style=ttk.Style();style.theme_use('clam')
@@ -265,7 +265,7 @@ class Details:
         staged.place(x=-100000,y=0,width=max(1,self.canvas.winfo_width()))
         self.body=staged
         try:
-            if not self.snapshot and self.section!='diagnostics':self.card('正在读取','打开侧栏后自动加载')
+            if not self.snapshot and self.section!='diagnostics':self.card('正在读取','打开顶栏后自动加载')
             elif self.section.startswith('tasks_'):self.tasks()
             elif self.section=='chain':self.chain()
             elif self.section=='weekly_quota':self.quota()
@@ -291,7 +291,7 @@ class Details:
         self.view_identity=(self.section,self.provider)
         self.key=key
         for section,b in self.nav:b.select(section==self.section or section=='tasks_running' and self.section.startswith('tasks_'))
-        self.subtitle.set('数据已过期 · 请启动侧栏' if stale else '本机状态 · 自动更新')
+        self.subtitle.set('数据已过期 · 请启动顶栏' if stale else '本机状态 · 自动更新')
     def update_version_badge(self):
         local=version.PLUGIN_VERSION
         state=self.update_status.get('state')
@@ -377,8 +377,9 @@ class Details:
         self.root.clipboard_clear();self.root.clipboard_append(diagnostic(self.snapshot,self.provider));self.root.update();self.subtitle.set('诊断摘要已复制 · 不含密钥和正文')
     def quota(self):
         q=self.snapshot.get('quota') or {};cycle=self.snapshot.get('quotaHistory')
-        account_label={'main':'主账号','secondary':'号池账号'}.get(q.get('quotaAccount'),'')
-        self.card(account_label+'周额度',f"剩余 {q.get('remaining','—')}%")
+        account_label={'main':'登录账号','secondary':'号池账号'}.get(q.get('quotaAccount'),'')
+        remaining=q.get('remaining')
+        self.card(account_label+'周额度',f'剩余 {remaining:.0f}%' if isinstance(remaining,(int,float)) else '剩余 —')
         if not cycle:self.card('开始记录后显示每日变化');return
         reset=dt.datetime.fromtimestamp(cycle['reset']);hours=max(0,int((cycle['reset']-time.time())/3600))
         self.card('距重置',f'{hours//24} 天 {hours%24} 小时 · {reset:%m/%d %H:%M}')
@@ -426,11 +427,11 @@ class Details:
         self.card('额度采样',f'上次边界采样：{time_value(boundary)}\n本周期完整采样：{value(cycle,"completeSamples")}\n首次采样：{time_value(cycle.get("firstAt"))}\n最后采样：{time_value(cycle.get("lastAt"))}')
         self.card('下降归因',f'未分配下降：{percent(cycle.get("unallocated"))}\n其他来源下降：{percent(cycle.get("otherUsed"))}\n修正次数：{value(cycle,"corrections")}')
         plugin_version=extra.get('pluginVersion') or sidebar.get('pluginVersion') or runtime.get('pluginVersion') or unknown
-        self.card('插件运行信息',f'程序版本：{version.PLUGIN_VERSION}\n进程上报版本：{plugin_version}\n快照版本：{value(snapshot,"version")}\n侧栏状态版本：{value(sidebar,"version")}\n刷新间隔：{value(sidebar,"refreshSeconds",lambda x:f"{x} 秒")}\n运行模式：{value(runtime,"mode",str)}\n当前可见：{value(runtime,"visible",lambda x:"是" if x else "否")}\n背景模式：{value(runtime,"background",str)}')
+        self.card('插件运行信息',f'程序版本：{version.PLUGIN_VERSION}\n进程上报版本：{plugin_version}\n快照版本：{value(snapshot,"version")}\n顶栏状态版本：{value(sidebar,"version")}\n刷新间隔：{value(sidebar,"refreshSeconds",lambda x:f"{x} 秒")}\n运行模式：{value(runtime,"mode",str)}\n当前可见：{value(runtime,"visible",lambda x:"是" if x else "否")}\n背景模式：{value(runtime,"background",str)}')
         self.note('诊断仅使用本地脱敏状态，缺少字段显示“未知”。\n不读取密钥、Cookie 或会话正文。')
     def services(self):
         rows=self.snapshot.get('modules',{}).get('services',[])
-        if not rows:self.card('尚未配置服务','在侧栏管理中添加本机服务地址')
+        if not rows:self.card('尚未配置服务','在顶栏管理中添加本机服务地址')
         for row in rows:
             body=self.card(row['label'],('● ' if row['state']=='online' else '○ ')+row['detail']+' · '+row['url'])
             def launch(r=row):local_url(r['url']);os.startfile(r['url'])

@@ -1,13 +1,10 @@
-"""Small cached, premultiplied-alpha surface for the native sidebar.
-
-Two GDI mattes recover coverage without baking a host color into glyph edges.
-No desktop capture, background polling, or host paint interception is needed.
-"""
+"""Cached premultiplied-alpha toolbar. No host paint interception or screen capture."""
 import ctypes as C
 from ctypes import wintypes as W
 import time
 from functools import lru_cache
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw
+from sidebar_styles import FRAME_INSET, FRAME_TOP, FRAME_RADIUS, next_image, palette, status_image
 from tooltip_card import Header, upload
 
 
@@ -19,95 +16,105 @@ def from_mattes(black, white, size):
     return Image.merge('RGBa',(*channels,alpha)).resize(size,Image.Resampling.BOX)
 
 
-def retain_row_hits(image, box, rows):
-    """Give empty row pixels minimal alpha; keep inter-row gaps transparent.
+def retain_cell_hits(image, box, cells):
+    """Give cells minimal alpha, leaving gaps free for dragging the host.
 
     Alpha 1/255 prevents native layered-window hit testing passing through the
     cards. White premultiplied (1,1,1,1) avoids a visible dark hit-area rectangle.
     """
     left,top,right,bottom=box
     mask=Image.new('L',image.size,0);draw=ImageDraw.Draw(mask)
-    for y0,y1 in rows:
-        lo,hi=max(top,y0),min(bottom,y1)
-        if lo<hi:draw.rectangle((0,lo-top,right-left-1,hi-top-1),fill=1)
+    for _,x0,x1 in cells:
+        lo,hi=max(left,x0),min(right,x1)
+        if lo<hi:draw.rectangle((lo-left,0,hi-left-1,bottom-top-1),fill=1)
     *channels,alpha=image.split()
     added=ImageChops.subtract(mask,alpha)
     return Image.merge('RGBa',(*(ImageChops.add(c,added) for c in channels),ImageChops.lighter(alpha,mask)))
 
 
 @lru_cache(maxsize=32)
-def hover_tile_surface(width,height,scale):
-    """A full-tile neutral hover wash, with the same soft corners as host icons."""
-    factor=3;p=lambda n:round(n*scale*factor)
-    size=(width*factor,height*factor)
-    image=Image.new('RGBA',size);shadow=Image.new('RGBA',size)
-    bounds=(p(.6),p(.8),size[0]-p(.6)-1,size[1]-p(.3)-1)
-    ImageDraw.Draw(shadow).rounded_rectangle(bounds,radius=p(8),fill=(0,0,0,4))
-    image.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(p(.65))))
-    ImageDraw.Draw(image).rounded_rectangle((p(.7),p(.4),size[0]-p(.7)-1,size[1]-p(.8)-1),
-                                            radius=p(8),fill=(75,73,69,12))
+def hover_tile_surface(width,height,scale,dark=False,framed=False):
+    """A single inset wash, aligned with the host title-bar controls."""
+    p=lambda n:round(n*scale*3)
+    image=Image.new('RGBA',(width*3,height*3))
+    dx,dy,radius=(FRAME_INSET,FRAME_TOP,FRAME_RADIUS) if framed else (2,2,6)
+    ImageDraw.Draw(image).rounded_rectangle((p(dx),p(dy),width*3-1-p(dx),height*3-1-p(dy)),
+                                           radius=p(radius),fill=palette(dark).hover)
     return image.resize((width,height),Image.Resampling.LANCZOS)
 
 
-def add_hover_tile(owner,image,box):
-    hovered=getattr(owner,'hover_tile',None)
-    if hovered is None:return image
-    for index,item in enumerate(owner.items):
-        if item['id']!=hovered:continue
-        top=round(owner.row_top(index)*owner.scale)
-        bottom=round((owner.row_top(index)+owner.item_height(item))*owner.scale)
-        if bottom<=box[1] or top>=box[3]:return image
-        tile=hover_tile_surface(round((34+2*getattr(owner,'hover_gutter',0))*owner.scale),bottom-top,owner.scale)
-        layer=Image.new('RGBA',image.size)
-        layer.paste(tile,(-box[0],top-box[1]))
-        # Put the hover wash behind the original glyph coverage. In particular,
-        # never flatten to a sampled host color or fade the numbers and dots.
-        return Image.alpha_composite(layer,image.convert('RGBA')).convert('RGBa')
-    return image
-
-
-def render_region(owner, box, size):
+def render_region(owner,box,size):
+    """Composite the same cached tiles for a whole frame or a small status update."""
     left,top,right,bottom=box
-    factor=3;width=(right-left)*factor;height=(bottom-top)*factor
-    w=owner.win
-    w.g.CreateDIBSection.argtypes=[W.HDC,C.c_void_p,W.UINT,C.POINTER(C.c_void_p),W.HANDLE,W.DWORD]
-    w.g.CreateDIBSection.restype=W.HBITMAP
-    w.g.SetViewportOrgEx.argtypes=[W.HDC,C.c_int,C.c_int,C.c_void_p]
-    w.g.SetViewportOrgEx.restype=W.BOOL
-    w.g.GdiFlush.restype=W.BOOL
-    dc=w.g.CreateCompatibleDC(None)
-    if not dc:raise C.WinError(C.get_last_error())
-    bits=C.c_void_p();header=Header(C.sizeof(Header),width,-height,1,32,0,0,0,0,0,0)
-    bitmap=w.g.CreateDIBSection(dc,C.byref(header),0,C.byref(bits),None,0)
-    if not bitmap:
-        w.g.DeleteDC(dc);raise C.WinError(C.get_last_error())
-    previous=w.g.SelectObject(dc,bitmap)
-    saved_bg=owner.bg;saved_clip=getattr(owner,'paint_clip',None)
-    saved_time=getattr(owner,'paint_time',None);owner.paint_time=time.monotonic()
-    try:
-        w.g.SetViewportOrgEx(dc,-left*factor,-top*factor,None)
-        owner.paint_clip=(top*factor,bottom*factor)
-        mattes=[]
-        for background in (0,0xffffff):
-            owner.bg=background
-            owner.paint_icon(dc,W.RECT(0,0,size[0]*factor,size[1]*factor),owner.scale*factor)
-            w.g.GdiFlush()
-            mattes.append(Image.frombytes('RGB',(width,height),C.string_at(bits,width*height*4),'raw','BGRX'))
-        image=from_mattes(*mattes,(right-left,bottom-top))
-        image=add_hover_tile(owner,image,box)
-        rows=[(round(owner.row_top(i)*owner.scale),round((owner.row_top(i)+owner.item_height(item))*owner.scale)) for i,item in enumerate(owner.items)]
-        return retain_row_hits(image,box,rows)
-    finally:
-        owner.bg=saved_bg;owner.paint_clip=saved_clip;owner.paint_time=saved_time
-        w.g.SelectObject(dc,previous);w.g.DeleteObject(bitmap);w.g.DeleteDC(dc)
+    bar=owner.bar
+    scale=owner.scale*bar.zoom
+    image=Image.new('RGBA',(right-left,bottom-top))
+    items=owner.items
+    hovered=getattr(owner,'hover_tile',None)
+    strength=owner.mark_strength(time.monotonic())
+    dark=owner.bar_dark
+    draw=ImageDraw.Draw(image)
+    middle=size[1]/2
+    def framed(i):
+        if i<0 or i>=len(items):return False
+        kind=items[i]['type']
+        return ((kind=='opencodex_today' and owner.config.get('style')=='01')
+                or (kind=='weekly_quota' and owner.config.get('quotaStyle')=='02'))
+
+    for n,(index,lo,hi) in enumerate(bar.regions()):
+        if hi<=left or lo>=right or index>=len(items):
+            continue
+        # Keep dividers out of draggable positive spacing. Never stamp color
+        # outside the input region, even with the tightest allowed gap.
+        if n and lo-bar.cells[n-1][2]<=round(4*scale) and not (framed(index) or framed(bar.cells[n-1][0])):
+            w=max(1,round(.65*scale))
+            y=round(6*scale)
+            draw.rectangle((lo-left,round(middle)-top-y,lo-left+w-1,round(middle)-top+y-1),
+                           fill=palette(dark).line)
+        if index<0:
+            art,mark_x,signal,unread=next_image(scale,dark),None,None,False
+        else:
+            item=items[index]
+            art,mark_x,signal,unread=owner.item_art(item,scale)
+        _,start,end=bar.cells[n]
+        cx=(start+end)/2
+        x=round(cx-art.width/2)-left
+        y=round(middle-art.height/2)-top
+        if index>=0 and items[index]['id']==hovered:
+            if framed(index):
+                wash=hover_tile_surface(art.width,art.height,scale,dark,True)
+                image.alpha_composite(wash,(x,y))
+            else:
+                wash=hover_tile_surface(hi-lo,size[1],scale,dark)
+                image.alpha_composite(wash,(lo-left,-top))
+        image.alpha_composite(art,(x,y))
+        if signal or unread:
+            mark=status_image(scale,dark,signal,unread,strength if signal=='running' else 1)
+            image.alpha_composite(mark,(x+round(mark_x*scale-mark.width/2),round(middle-mark.height/2)-top))
+    return retain_cell_hits(image.convert('RGBa'),box,bar.cells)
+
+
+def print_client(owner,dc):
+    """Serve WM_PRINTCLIENT from the current transparent toolbar on a solid matte."""
+    if not owner.bar:
+        return
+    width,height=owner.bar.geometry[2:]
+    image=render_region(owner,(0,0,width,height),(width,height)).convert('RGBA')
+    target=Image.new('RGB',image.size,'#222222' if owner.bar_dark else '#f8f7f6')
+    target.paste(image,mask=image.getchannel('A'))
+    header=Header(C.sizeof(Header),width,-height,1,32,0,0,0,0,0,0)
+    put=owner.win.g.SetDIBitsToDevice
+    put.argtypes=[W.HDC,C.c_int,C.c_int,W.DWORD,W.DWORD,C.c_int,C.c_int,W.UINT,W.UINT,C.c_void_p,C.c_void_p,W.UINT]
+    put(dc,0,0,width,height,0,0,0,height,target.tobytes('raw','BGRX'),C.byref(header),0)
 
 
 def present(owner, box=None):
+    if not owner.bar:return
     rect=W.RECT()
     if not owner.win.u.GetClientRect(owner.hwnd,C.byref(rect)):return
     size=(rect.right,rect.bottom)
     if min(size)<=0:return
-    key=(owner.hwnd,owner.scale,size)
+    key=(owner.hwnd,owner.scale,size,owner.bar,owner.bar_dark)
     if getattr(owner,'alpha_surface_key',None)!=key:
         owner.alpha_surface=Image.new('RGBa',size)
         owner.alpha_surface_key=key;box=None

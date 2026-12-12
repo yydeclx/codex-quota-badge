@@ -1,6 +1,6 @@
 import unittest
 from PIL import Image
-from sidebar_transparency import from_mattes, retain_row_hits
+from sidebar_transparency import from_mattes, retain_cell_hits
 
 
 class TransparencyTests(unittest.TestCase):
@@ -21,12 +21,12 @@ class TransparencyTests(unittest.TestCase):
             output=Image.alpha_composite(Image.new('RGBA',(2,1),(bg,bg,bg,255)),result.convert('RGBA'))
             self.assertAlmostEqual(output.getpixel((1,0))[0],38+bg*127/255,delta=1)
 
-    def test_hit_surface_retains_rows_but_not_gaps(self):
-        blank=Image.new('RGBa',(6,10))
-        result=retain_row_hits(blank,(0,20,6,30),[(18,24),(27,40)])
-        self.assertEqual(result.getpixel((3,2)),(1,1,1,1))
-        self.assertEqual(result.getpixel((3,5)),(0,0,0,0))
-        self.assertEqual(result.getpixel((3,8)),(1,1,1,1))
+    def test_hit_surface_retains_columns_but_not_drag_gaps(self):
+        blank=Image.new('RGBa',(10,6))
+        result=retain_cell_hits(blank,(20,0,30,6),[(0,18,24),(1,27,40)])
+        self.assertEqual(result.getpixel((2,3)),(1,1,1,1))
+        self.assertEqual(result.getpixel((5,3)),(0,0,0,0))
+        self.assertEqual(result.getpixel((8,3)),(1,1,1,1))
         # Minimal white alpha rounds to the original light rail color.
         for color in (243,213,180):
             output=Image.alpha_composite(Image.new('RGBA',result.size,(color,color,color,255)),result.convert('RGBA'))
@@ -34,7 +34,7 @@ class TransparencyTests(unittest.TestCase):
 
     def test_hit_surface_preserves_existing_ink(self):
         image=Image.new('RGBa',(4,4),(38,37,36,128))
-        result=retain_row_hits(image,(0,0,4,4),[(0,4)])
+        result=retain_cell_hits(image,(0,0,4,4),[(0,0,4)])
         self.assertEqual(result.tobytes(),image.tobytes())
 
     def test_invalid_colored_edges_cannot_exceed_alpha(self):

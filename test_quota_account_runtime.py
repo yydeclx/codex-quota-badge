@@ -42,6 +42,58 @@ class AccountRuntimeTests(unittest.TestCase):
                 b.check_pool_selection()
                 self.assertEqual(b.quota_generation,old+1)
 
+    def test_auto_follows_selection_and_rejects_racing_results_including_same_role(self):
+        from quota_attribution import account_key
+        b=self.badge();b.config['quotaAccount']='auto'
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, OPENCODEX_HOME=directory):
+            path=Path(directory)/'config.json'
+            previous=None
+            for n,ident in enumerate(('__main__','one','two','__main__')):
+                path.write_text(json.dumps({'activeCodexAccountId':ident,'activeCodexAccountPinned':ident,
+                    'codexAccounts':[{'id':i,'isMain':False} for i in ('one','two')]}))
+                os.utime(path,(1800000000+n,1800000000+n))
+                if previous:
+                    b.next_pool_check=float('inf')
+                    self.assertFalse(b.accept_quota(previous))
+                    self.assertIsNone(b.data)
+                    self.assertEqual(b.next_refresh,0)
+                role='main' if ident=='__main__' else 'secondary'
+                q={'quotaAccount':role,'quotaAccountKey':account_key(role,ident),
+                   'remaining':n*25,'resetsAt':2000000000,'updatedAt':1800000000+n}
+                self.assertTrue(b.accept_quota(q))
+                self.assertEqual(b.data,q)
+                b.quota_history.select.assert_called_with(q['quotaAccountKey'])
+                self.assertEqual(b.config['quotaAccount'],'auto')
+                previous=q
+
+    def test_visible_background_tracks_manual_switch_without_regular_fetches(self):
+        b=self.badge()
+        b.config={'quotaAccount':'auto'}
+        b.target=11;b.hwnd=22;b.test_host=None;b.win=MagicMock()
+        b.win.u.IsIconic.return_value=False
+        b.check_for_update=MagicMock();b.refresh_composer=MagicMock()
+        b.sync_power_mode=MagicMock(return_value=False)
+        b.busy=b.boundary_busy=False
+        b.refresh=MagicMock(side_effect=lambda:setattr(b,'next_refresh',123))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, OPENCODEX_HOME=directory):
+            path=Path(directory)/'config.json'
+            for n,ident in enumerate(('__main__','one','two','__main__')):
+                path.write_text(json.dumps({'activeCodexAccountId':ident,
+                    'codexAccounts':[{'id':i,'isMain':False} for i in ('one','two')]}))
+                os.utime(path,(1800000000+n,1800000000+n))
+                b.next_pool_check=0
+                b.win.u.IsIconic.return_value=True
+                b.heartbeat()
+                self.assertEqual(b.refresh.call_count,n)
+                b.win.u.IsIconic.return_value=False
+                b.heartbeat()
+                self.assertEqual(b.pool_member,ident)
+                self.assertEqual(b.refresh.call_count,n+1)
+                b.next_pool_check=0
+                b.heartbeat()
+                self.assertEqual(b.refresh.call_count,n+1)
+            b.win.u.SetTimer.assert_not_called()
+
     def test_late_success_and_failure_never_override_new_selection(self):
         for data,error in (({'remaining':50},False),(None,'TimeoutError')):
             b=self.badge();b.results.put((data,error,1))

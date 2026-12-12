@@ -1,13 +1,15 @@
-"""Configurable native sidebar companion: data adapters, rows and management."""
+"""Configurable Windows title bar companion, data adapters and management."""
 import ctypes as C
 from ctypes import wintypes as W
 import datetime as dt
+from dataclasses import dataclass
 import json
 import os
 import queue
 import threading
 import time
-from native_badge import Badge, rgb, write_runtime_json
+from native_badge import Badge, write_runtime_json
+from sidebar_styles import BAR_HEIGHT, item_width
 from sidebar_data import CONFIG, load_config, save_config, fetch_usage, item_usage, compact_tokens, sync_provider_items, composer_enabled
 from tooltip_card import LayeredSurface, render_usage_card, upload
 from composer_usage import ANCHOR_READY, ANCHOR_WAKE_TIMER, FADE_TIME, POPUP_TRAVEL, animations_enabled, ease
@@ -16,22 +18,87 @@ from version import PLUGIN_VERSION
 
 TOOLTIP_MOTION_TIMER = 4  # controller window only
 
+# The Windows client draws a 36 DIP title bar in its client area. Keep the
+# menu through Help, the three caption buttons and the resize edge free.
+MENU_END, CAPTION_BUTTONS, BAR_START = 304, 146, 334
+NEXT_PAGE = -2
+
+
+@dataclass(frozen=True)
+class TopBar:
+    geometry: tuple
+    cells: tuple  # (item index, left, right) in badge client pixels
+    zoom: float
+    page: int
+    pages: int
+
+    def regions(self):
+        """Split overlapping padding once for hover, hit testing and dividers."""
+        for n,(index,left,right) in enumerate(self.cells):
+            if n:
+                left=max(left,(self.cells[n-1][2]+left)//2)
+            if n+1<len(self.cells):
+                right=min(right,(right+self.cells[n+1][1])//2)
+            yield index,left,right
+
+    def hit(self,x,default=-1):
+        return next((i for i,left,right in self.regions() if left<=x<right),default)
+
+
+def top_bar(items,config,client_width,scale,page=0):
+    available=client_width-round(MENU_END*scale)-round(CAPTION_BUTTONS*scale)
+    if not items or available<round(40*scale):return None
+    widths=[item_width(i['type'],config) for i in items]
+    gaps=[i.get('gapAfter',0) for i in items]
+    full=sum(widths)+sum(gaps[:-1])
+    # Keep the text readable in a narrow window. Only show a page control
+    # when the whole row cannot fit, even at the compact scale.
+    pages=[[]]
+    if full*scale*.8<=available:
+        pages[0]=list(range(len(items)))
+    else:
+        used=0
+        for i,width in enumerate(widths):
+            add=width+(gaps[i-1] if used else 0)
+            if used and (used+add+24)*scale*.8>available:
+                pages.append([]);used=0;add=width
+            pages[-1].append(i)
+            used+=add
+    page=page%len(pages)
+    indices=pages[page]
+    total=sum(widths[i] for i in indices)+sum(gaps[i] for i in indices[:-1])
+    if len(pages)>1:total+=24
+    zoom=min(1.,available/(total*scale))
+    unit=scale*zoom
+    cells=[];cursor=0
+    for i in indices:
+        cells.append((i,round(cursor*unit),round((cursor+widths[i])*unit)))
+        cursor+=widths[i]+gaps[i]
+    width=round(total*unit)
+    if len(pages)>1:cells.append((NEXT_PAGE,cells[-1][2],width))
+    x=max(round(MENU_END*scale),min(round((BAR_START+config.get('horizontalOffset',0))*scale),
+                                  client_width-round(CAPTION_BUTTONS*scale)-width))
+    return TopBar((x,round(config.get('topOffset',3)*scale),width,round(BAR_HEIGHT*scale)),
+                  tuple(cells),zoom,page,len(pages))
+
 def breathing_level(now):
-    """Return a restrained, smooth activity alpha for the running dot."""
+    """Return a restrained, smooth activity alpha for the running mark."""
     phase=(float(now)%2.0)/2.0
     # Periodic smootherstep easing keeps the first and second derivatives
     # continuous at both endpoints. This avoids visible alpha steps on the
-    # tiny antialiased dot while leaving a short, natural dwell at each end.
+    # tiny antialiased mark while leaving a short, natural dwell at each end.
     x=phase*2 if phase<.5 else (phase-.5)*2
     eased=x*x*x*(x*(x*6-15)+10)
     smooth=eased if phase<.5 else 1-eased
-    return .60+.40*smooth
+    return .67+.23*smooth
 
 
 class SidebarPlugin(Badge):
     per_pixel_alpha=True
-    hover_gutter=3  # Extra DIP on each side; keep the icon's screen position.
-    hover_vertical_inset=2
+    bar=None
+    bar_page=0
+    bar_dark=False
+    bar_motion=True
 
     def __init__(self,test_host=None):
         from sidebar_activity import ProviderActivity
@@ -48,7 +115,7 @@ class SidebarPlugin(Badge):
         self.compact_rows=CompactRows();self.quota_alert=QuotaAlert(CONFIG.with_name('quota-alert-state.json'))
         from reset_signals import ResetSignals
         self.reset_signals=ResetSignals(CONFIG.with_name('reset-signals.json'));self.reset_signals.nextPoll=max(self.reset_signals.nextPoll,time.time()+15);self.reset_signal_results=queue.Queue()
-        self.activity_frame=False
+        self.last_mark_strength=None
         self.config_stamp=CONFIG.stat().st_mtime_ns
         self.config_error=None
         self.usage,self.usage_error=self.restore_last_usage() if not test_host else (None,None)
@@ -105,49 +172,55 @@ class SidebarPlugin(Badge):
         pid=W.DWORD()
         return bool(self.win.u.GetWindowThreadProcessId(self.target,C.byref(pid)) and pid.value==lease.get('pid'))
 
-    def item_height(self,item):
-        if item['type']=='weekly_quota':
-            from quota_styles import quota_height
-            return quota_height(self.config.get('quotaStyle','01'))+2*self.hover_vertical_inset
-        return 30+2*self.hover_vertical_inset
-
-    def row_top(self,index):
-        return sum(self.item_height(i)+i.get('gapAfter',0) for i in self.items[:index])
-
     def index_at(self,position,default=-1):
-        # Negative gaps overlap row hit areas. Choose the nearest centre so
-        # the lower icon is not intercepted by the preceding row's rectangle.
-        candidates=[]
-        for index,item in enumerate(self.items):
-            top=self.row_top(index);height=self.item_height(item)
-            if top<=position<top+height:candidates.append((abs(position-top-height/2),-index))
-        return -min(candidates)[1] if candidates else default
+        if not self.bar:return default
+        index=self.bar.hit(position,default)
+        return index if index<len(self.items) else default
 
     def layout(self):
-        if not self.hwnd or not self.win.u.IsWindow(self.hwnd) or self.win.u.IsIconic(self.target):
-            return
-        if not self.items:
+        if not self.hwnd or not self.win.u.IsWindow(self.hwnd):return
+        bar=None
+        if (self.target and self.win.u.IsWindow(self.target) and not self.win.u.IsIconic(self.target)
+                and self.win.u.IsWindowVisible(self.target) and self.items):
+            rect=W.RECT()
+            if not self.win.u.GetClientRect(self.target,C.byref(rect)):return
+            scale=(self.win.u.GetDpiForWindow(self.target) or 96)/96
+            bar=top_bar(self.items,self.config,rect.right,scale,self.bar_page)
+        if not bar:
+            self.bar=None
             self.win.u.ShowWindow(self.hwnd,0)
+            self.track_hover(False)
             return
-        rect=W.RECT()
-        if not self.win.u.GetClientRect(self.target,C.byref(rect)):
-            return
-        self.scale=(self.win.u.GetDpiForWindow(self.target) or 96)/96
-        s=self.scale
-        geometry=self.client_geometry(rect,s)
-        if geometry != self.geometry or not self.win.u.IsWindowVisible(self.hwnd):
-            if not self.win.u.SetWindowPos(self.hwnd,W.HWND(0),*geometry,0x10|0x40):
+        geometry=bar.geometry
+        flags=0x10|0x40  # SWP_NOACTIVATE | SWP_SHOWWINDOW
+        if self.owned_popup:
+            origin=W.POINT(*geometry[:2])
+            if not self.win.u.ClientToScreen(self.target,C.byref(origin)):return
+            geometry=(origin.x,origin.y,*geometry[2:])
+            flags|=0x4  # SWP_NOZORDER
+        show=not self.win.u.IsWindowVisible(self.hwnd)
+        redraw=show or self.geometry is None or self.bar!=bar or self.scale!=scale
+        if self.target!=getattr(self,'bar_theme_host',None):
+            self.read_bar_preferences()
+            redraw=True
+        if geometry!=self.geometry or show:
+            if not self.win.u.SetWindowPos(self.hwnd,W.HWND(0),*geometry,flags):
                 return
             self.geometry=geometry
             self.layout_events+=1
-            self.request_repaint()
+        self.scale=scale;self.bar=bar;self.bar_page=bar.page
+        if redraw:self.request_repaint()
 
-    def client_geometry(self,rect,scale):
-        """One DIP layout contract for child and owned-popup window surfaces."""
-        height=round((self.row_top(len(self.items)-1)+self.item_height(self.items[-1]))*scale)
-        x=round((6+self.config.get('horizontalOffset',0))*scale)-round(self.hover_gutter*scale)
-        return (x,max(0,rect.bottom-round(self.config['bottomOffset']*scale)-height),
-                round((34+2*self.hover_gutter)*scale),height)
+    def read_bar_preferences(self):
+        # Use the host's title-bar preference, independent of the desktop wallpaper.
+        self.bar_theme_host=self.target
+        dark=W.BOOL()
+        try:
+            read=C.WinDLL('dwmapi').DwmGetWindowAttribute
+            self.bar_dark=read(W.HWND(self.target),20,C.byref(dark),C.sizeof(dark))==0 and bool(dark.value)
+        except (OSError,AttributeError):
+            self.bar_dark=False
+        self.bar_motion=animations_enabled(self.win)
 
     def request_repaint(self,rect=None):
         """Coalesce content changes; ULW surfaces do not rely on WM_PAINT.
@@ -233,61 +306,42 @@ class SidebarPlugin(Badge):
             self.month_error=self.week_error='后台读取暂不可用'
 
 
-    def paint_icon(self,dc,rect,s):
-        brush=self.win.g.CreateSolidBrush(self.bg)
-        self.win.u.FillRect(dc,C.byref(rect),brush)
-        self.win.g.DeleteObject(brush)
-        self.win.g.SetViewportOrgEx.argtypes=[W.HDC,C.c_int,C.c_int,C.c_void_p]
-        self.win.g.SetViewportOrgEx.restype=W.BOOL
-        origin=W.POINT()
-        self.win.g.GetViewportOrgEx.argtypes=[W.HDC,C.POINTER(W.POINT)]
-        self.win.g.GetViewportOrgEx(dc,C.byref(origin))
-        gutter=round(round(self.hover_gutter*self.scale)*s/self.scale)
-        self.win.g.SetViewportOrgEx(dc,origin.x+gutter,origin.y,None)
-        try:self.paint_rows(dc,s)
-        finally:self.win.g.SetViewportOrgEx(dc,origin.x,origin.y,None)
+    def paint(self,hwnd,dc):
+        # Keep WM_PRINTCLIENT diagnostics on the exact same pixels as the live bar.
+        from sidebar_transparency import print_client
+        print_client(self,dc)
 
-    def paint_rows(self,dc,s):
-        self.win.g.SetBkMode(dc,1)
-        for index,item in enumerate(self.items):
-            y=round((self.row_top(index)+self.hover_vertical_inset)*s)
-            clip=getattr(self,'paint_clip',None)
-            if clip and (y>=clip[1] or y+round(self.item_height(item)*s)<=clip[0]):continue
-            if item['type'] not in ('weekly_quota','opencodex_today'):
-                from sidebar_styles import draw_module
-                from sidebar_modules import module_value
-                value=module_value(item['type'],self.modules.view(),self.config)
-                draw_module(self.win,dc,s,y,item['type'],value,tuple((self.bg >> (8*n)) & 255 for n in range(3)))
-                continue
-            if item['type']=='weekly_quota':
-                origin=W.POINT()
-                self.win.g.GetViewportOrgEx.argtypes=[W.HDC,C.POINTER(W.POINT)]
-                self.win.g.GetViewportOrgEx(dc,C.byref(origin))
-                self.win.g.SetViewportOrgEx(dc,origin.x,origin.y+y,None)
-                from quota_styles import draw_quota
-                valid=self.valid();five_hour=self.data.get('fiveHour') if valid else None
-                five_remaining=five_hour.get('remaining') if isinstance(five_hour,dict) and five_hour.get('resetsAt',0)>time.time() else None
-                reset_signal=self.reset_signals.view();signal_state='confirmed' if reset_signal.get('accountConfirmation') else 'explicit' if reset_signal.get('state')=='signal' else None
-                draw_quota(self.win,dc,s,0,self.data['remaining'] if valid else None,self.config.get('quotaStyle','01'),five_remaining,
-                           tuple((self.bg >> (8*n)) & 255 for n in range(3)),signal_state)
-                self.win.g.SetViewportOrgEx(dc,origin.x,origin.y,None)
-                continue
-            from sidebar_styles import draw_token
-            usage=self.row_usage(item)
-            value=compact_tokens(usage['totalTokens'] if usage else None)
-            label='GPT' if item['provider']=='openai' else item['label']
-            cached=getattr(self,'cached_indicator_map',{}).get(item['provider'])
-            running,completed=(cached[0] if cached else self.indicators(item['provider']))
-            # Keep the running marker visibly green throughout the breathing
-            # cycle.  At 25% the antialiased 3.6-DIP dot blended into the
-            # sidebar background and looked absent in normal screenshots.
-            tick=getattr(self,'paint_time',None)
-            level=breathing_level(tick if tick is not None else time.monotonic()) if running else 0
-            health=cached[1] if cached else self.chain_health(item['provider'])
-            color=(76,157,114) if running else {'red':(194,76,69),'amber':(190,137,49)}.get(health[0],(76,157,114))
-            if health[0] and not running:level=1
-            draw_token(self.win,dc,s,y,label,value,self.config['style'],level if self.config.get('activityEnabled',True) else None,color,completed,
-                       background=tuple(self.bg>>shift&255 for shift in (0,8,16)))
+    def item_art(self,item,scale):
+        """Cache static glyphs separately from the animation. No I/O in paint."""
+        from sidebar_styles import token_art,module_image
+        kind=item['type']
+        if kind=='weekly_quota':
+            from quota_styles import quota_image
+            data=self.data if self.valid() else {}
+            five=data.get('fiveHour')
+            short=five.get('remaining') if isinstance(five,dict) and five.get('resetsAt',0)>time.time() else None
+            reset=self.reset_signals.view()
+            signal='confirmed' if reset.get('accountConfirmation') else 'amber' if reset.get('state')=='signal' else None
+            art=quota_image(scale,self.config.get('quotaStyle','01'),data.get('remaining'),short,self.bar_dark,signal)
+            return art,None,None,False
+        if kind!='opencodex_today':
+            from sidebar_modules import module_value
+            value=module_value(kind,self.modules.view(),self.config)
+            return module_image(scale,kind,str(value),self.bar_dark),None,None,False
+        usage=self.row_usage(item)
+        value=compact_tokens(usage['totalTokens'] if usage else None)
+        provider=item['provider']
+        label='GPT' if provider=='openai' else item['label']
+        art,mark_x=token_art(scale,label,value,self.config['style'],self.bar_dark)
+        if not self.config.get('activityEnabled',True):
+            return art,None,None,False
+        cached=getattr(self,'cached_indicator_map',{}).get(provider)
+        (running,completed),health=cached or (self.indicators(provider),self.chain_health(provider))
+        return art,mark_x,('running' if running else health[0]),completed
+
+    def mark_strength(self,now):
+        return round(breathing_level(now)*32)/32 if self.bar_motion else .85
+
 
     def indicators(self,provider):
         if not self.config.get('activityEnabled',True):return False,False
@@ -390,27 +444,32 @@ class SidebarPlugin(Badge):
             self.cached_indicator_map={provider:(indicators,health) for provider,indicators,health in self.cached_indicator_states}
             self.next_indicator_check=now+.5
         states=self.cached_indicator_states
-        active=any(indicators[0] for _,indicators,health in states)
+        active=self.bar_motion and any(indicators[0] for _,indicators,health in states)
         self.set_hover_cadence(75 if active else 150)
         changed=states!=getattr(self,'last_activity_states',None)
         self.last_activity_states=states
-        if (active or self.activity_frame or changed) and self.hwnd and self.win.u.IsWindowVisible(self.hwnd) and not self.win.u.IsIconic(self.target):
+        strength=self.mark_strength(now) if active else None
+        pulse_changed=strength!=getattr(self,'last_mark_strength',None)
+        self.last_mark_strength=strength
+        if (pulse_changed or changed) and self.hwnd and self.win.u.IsWindowVisible(self.hwnd) and not self.win.u.IsIconic(self.target):
             if changed:self.request_repaint()
             else:
-                for index,item in enumerate(self.items):
+                items=self.items
+                for index,left,right in self.bar.cells if self.bar else ():
+                    if not 0<=index<len(items):continue
+                    item=items[index]
                     if item['type']=='opencodex_today' and self.cached_indicator_map.get(item['provider'],((False,False),(None,None)))[0][0]:
-                        top=self.row_top(index)
-                        r=W.RECT(round((24+self.hover_gutter)*self.scale),round(top*self.scale),round((34+self.hover_gutter)*self.scale),round((top+17+self.hover_vertical_inset)*self.scale))
+                        unit=self.scale*self.bar.zoom
+                        y=self.bar.geometry[3]/2
+                        r=W.RECT(left,round(y-5*unit)-1,right,round(y+5*unit)+1)
                         self.request_repaint(r)
-        self.activity_frame=active
         # Resolve the actual icon under the pointer before handling its popup.
         # Moving onto the popup must remove the icon's hover wash immediately.
         item=None
         if self.hwnd and self.win.u.IsWindow(self.hwnd):
             point,bounds=W.POINT(),W.RECT()
             if self.win.u.GetCursorPos(C.byref(point)) and self.win.u.GetWindowRect(self.hwnd,C.byref(bounds)):
-                position=(point.y-bounds.top)/self.scale
-                index=self.index_at(position)
+                index=self.index_at(point.x-bounds.left)
                 if bounds.left<=point.x<bounds.right and bounds.top<=point.y<bounds.bottom and index>=0:item=self.items[index]['id']
         self.set_hover_tile(item)
         if getattr(self,'menu_active',False):return
@@ -470,13 +529,23 @@ class SidebarPlugin(Badge):
         if not self.items or not self.hwnd or not self.tooltip:return
         point=W.POINT();bounds=W.RECT()
         if not (self.win.u.GetCursorPos(C.byref(point)) and self.win.u.GetWindowRect(self.hwnd,C.byref(bounds))):return
-        position=(point.y-bounds.top)/self.scale
-        index=self.index_at(position,len(self.items)-1)
+        index=self.index_at(point.x-bounds.left)
+        if index==NEXT_PAGE:
+            self.flip_page(1)
+            return
+        if index<0:return
         item=self.items[index]
         if self.hover_item!=item['id']:
             self.track_hover(False)
             self.hover_item=item['id'];self.hover_focus=None;self.hover_offset=0;self.last_tooltip_text=None
         self.open_tooltip();self.hover_since=time.monotonic()
+
+    def flip_page(self,delta):
+        if not self.bar or self.bar.pages<=1:return
+        self.track_hover(False)
+        self.hover_item=self.hover_tile=self.hover_focus=None
+        self.bar_page=(self.bar.page+delta)%self.bar.pages
+        self.layout()
 
     def create_tooltip(self):
         self.stop_tooltip_motion()
@@ -563,7 +632,7 @@ class SidebarPlugin(Badge):
         alpha=initial+(target-initial)*amount
         if target:
             x,y=self.tooltip_anchor((surface.size.cx,surface.size.cy))
-            left,top=position or (x-round(POPUP_TRAVEL*self.scale),y)
+            left,top=position or (x,y-round(POPUP_TRAVEL*self.scale))
             position=(round(left+(x-left)*amount),round(top+(y-top)*amount))
         surface.present(self.tooltip,round(255*alpha),position)
         self.tooltip_alpha=alpha
@@ -596,7 +665,8 @@ class SidebarPlugin(Badge):
             plan_type=self.data.get('planType') if valid else None
             if not (isinstance(five_hour,dict) and five_hour.get('resetsAt',0)>time.time()):five_hour=None
             reset_signal=self.reset_signals.view()
-            reset_signal={**reset_signal,'quotaAccountLabel':'号池账号' if self.config.get('quotaAccount')=='secondary' else '主账号'}
+            role=self.data.get('quotaAccount') if valid else self.config.get('quotaAccount')
+            reset_signal={**reset_signal,'quotaAccountLabel':{'main':'登录账号','secondary':'号池账号'}.get(role)}
             age=reset_signal.get('syncAgeSeconds')
             if isinstance(age,(int,float)):
                 reset_signal={**reset_signal,'syncAgeSeconds':min(3600,max(0,int(age//60)*60))}
@@ -719,17 +789,16 @@ class SidebarPlugin(Badge):
             self.last_tooltip_text=key
 
     def tooltip_anchor(self,size):
-        # Compute the selected row's final anchor before touching the window.
-        # The base implementation centers on the whole badge; calling it first
-        # moved a visible popup twice on every live metrics/hover repaint.
+        # Anchor directly below the selected cell in screen coordinates.
         badge,host=W.RECT(),W.RECT()
         self.win.u.GetWindowRect(self.hwnd,C.byref(badge))
         self.win.u.GetWindowRect(self.target,C.byref(host))
-        index=self.items.index(self.selected_item())
-        center=badge.top+round((self.row_top(index)+self.item_height(self.items[index])/2)*self.scale)
-        width,height=size;gap=round(8*self.scale)
-        x=min(badge.right+gap,host.right-width-gap)
-        y=max(host.top+gap,min(center-height//2,host.bottom-height-gap))
+        index=self.items.index(self.selected_item()) if self.items else -1
+        cells=self.bar.cells if self.bar else ()
+        center=badge.left+next(((lo+hi)//2 for i,lo,hi in cells if i==index),0)
+        width=size[0];gap=round(6*self.scale)
+        x=max(host.left+gap,min(center-width//2,host.right-width-gap))
+        y=badge.bottom+gap
         return x,y
 
     def position_tooltip(self):
@@ -758,15 +827,28 @@ class SidebarPlugin(Badge):
         return quota
 
     def accept_quota(self,data):
-        if 'quotaAccount' in self.config and (data.get('quotaAccount')!=self.config['quotaAccount'] or not data.get('quotaAccountKey')):
-            return False
         key=data.get('quotaAccountKey')
+        mode=self.config.get('quotaAccount')
+        if mode in ('auto','secondary'):
+            # A selection can change while the worker reads usage/history.
+            # Recheck before a late result can be shown or written to a ledger.
+            from quota_attribution import account_key
+            self.check_pool_selection(force=True)
+            ident=getattr(self,'pool_member',None)
+            role='main' if ident=='__main__' else 'secondary'
+            if not ident or data.get('quotaAccount')!=role or key!=account_key(role,ident):
+                self.next_refresh=0
+                return False
+        elif mode and (data.get('quotaAccount')!=mode or not key):
+            return False
         if hasattr(self.quota_history,'select'):
             self.quota_history.select(key)
         if '_attribution' in data:
             self.quota_history.observe(data)
             data={k:v for k,v in data.items() if k!='_attribution'}
         previous=getattr(self,'data',None) or {}
+        if previous.get('fiveHour')!=data.get('fiveHour'):
+            self.last_visual=None
         if previous.get('quotaAccountKey')!=key:
             self.last_quota_remaining=None;self.pending_settlement=None
         if self.reset_signals.data is not None and self.reset_signals.data.get('quotaAccountKey')!=key:
@@ -779,6 +861,8 @@ class SidebarPlugin(Badge):
     def clear_quota_selection(self):
         self.quota_generation += 1
         self.data=None;self.error=False;self.refresh_failures=0;self.next_refresh=0
+        self.last_quota_error=None;self.last_quota_failure_at=None
+        self.next_snapshot=0
         self.last_quota_remaining=None;self.pending_settlement=None;self.last_complete_sample=0
         self.quota_history.select(None)
         if isinstance(self.reset_signals.data,dict):
@@ -786,27 +870,32 @@ class SidebarPlugin(Badge):
             self.reset_signals.data.pop('accountCandidate',None)
         self.last_tooltip_text=None
 
-    def check_pool_selection(self):
-        if self.config.get('quotaAccount') != 'secondary':
+    def check_pool_selection(self,force=False):
+        mode=self.config.get('quotaAccount')
+        if mode not in ('auto','secondary'):
             return
         now=time.monotonic()
-        if now < getattr(self,'next_pool_check',0):
+        if not force and now < getattr(self,'next_pool_check',0):
             return
-        self.next_pool_check=now+5
+        # Reuse the existing heartbeat. Only parse a changed file.
+        self.next_pool_check=now+.8
         from pathlib import Path
         from quota_badge import selected_pool_account
         root=Path(os.environ.get('OPENCODEX_HOME') or Path.home()/'.opencodex')
         try:
-            stamp=(root/'config.json').stat().st_mtime_ns
+            stat=(root/'config.json').stat()
+            stamp=(stat.st_mtime_ns,stat.st_size,stat.st_ino,mode)
             if stamp==getattr(self,'pool_selection_stamp',None):
                 return
-            member=selected_pool_account(root)['id']
+            member=selected_pool_account(root,allow_login=mode=='auto')['id']
         except (OSError,ValueError):
             stamp=member=None
         self.pool_selection_stamp=stamp
         if member != getattr(self,'pool_member',None):
             self.pool_member=member
             self.clear_quota_selection()
+            return True
+        return False
 
     def reload_config(self):
         stamp=CONFIG.stat().st_mtime_ns
@@ -819,9 +908,9 @@ class SidebarPlugin(Badge):
         account_changed=candidate.get('quotaAccount','main')!=self.config.get('quotaAccount','main')
         self.config=candidate;self.config_stamp=stamp;self.config_error=None
         if account_changed:
-            self.pool_selection_stamp=None
+            self.pool_selection_stamp=None;self.pool_member=None;self.next_pool_check=0
             self.clear_quota_selection()
-        self.hover_tile=None
+        self.hover_tile=None;self.bar_page=0
         self.activity.set_enabled(self.config.get('realtimeMetricsEnabled',True))
         self.hover_item=None;self.last_tooltip_text=None;self.geometry=None
         self.layout();self.request_repaint()
@@ -837,14 +926,16 @@ class SidebarPlugin(Badge):
         from pathlib import Path
         point=W.POINT();self.win.u.GetCursorPos(C.byref(point))
         bounds=W.RECT();self.win.u.GetWindowRect(self.hwnd,C.byref(bounds))
-        position=(point.y-bounds.top)/self.scale
-        index=self.index_at(position,len(self.items)-1)
+        index=self.index_at(point.x-bounds.left) if hwnd==self.hwnd else -1
+        selected=self.items[index]['id'] if index>=0 else getattr(self,'hover_item',None) or ''
         from interaction_runtime import trace
         trace('menu_launch')
-        self.context_process=subprocess.Popen([str(Path(sys.executable).with_name('pythonw.exe')),str(CONFIG.with_name('sidebar_context.py')),str(point.x),str(point.y),self.items[index]['id']],creationflags=subprocess.CREATE_NO_WINDOW)
+        self.context_process=subprocess.Popen([str(Path(sys.executable).with_name('pythonw.exe')),str(CONFIG.with_name('sidebar_context.py')),str(point.x),str(point.y),selected],creationflags=subprocess.CREATE_NO_WINDOW)
 
     def window_event(self,hook,event,hwnd,obj,child,thread,stamp):
         super().window_event(hook,event,hwnd,obj,child,thread,stamp)
+        if not self.closing and hwnd==self.target and obj==0 and child==0 and event in (0x8002,0x8003):
+            self.layout()
         if not getattr(self,'power_ready',False) or self.closing:return
         if event==3:
             # Queue on the UI message loop rather than refresh inside WinEvent.
@@ -902,14 +993,14 @@ class SidebarPlugin(Badge):
             if interactive:self.set_hover_cadence(150)
             elif not pointer_active:
                 self.win.u.KillTimer(self.controller,2);self.hover_timer_ms=None
-                self.set_hover_tile(None);self.track_hover(False);self.activity_frame=False
+                self.set_hover_tile(None);self.track_hover(False);self.last_mark_strength=None
         if active==getattr(self,'foreground_mode',None):return active
         self.foreground_mode=active
         self.win.u.SetTimer(self.controller,1,1000 if active else 10000,None)
         if active:
             # Keep the breathing animation smooth without waking the paint
-            # path at 20 Hz. The dot itself is still redrawn as a small clip.
-            self.next_indicator_check=0;self.last_tooltip_text=None
+            # path at 20 Hz. Only a small clip around the mark is redrawn.
+            self.next_indicator_check=0;self.next_pool_check=0;self.last_tooltip_text=None
             # Refresh live state on return, but retain valid history/usage deadlines.
             if time.monotonic()-getattr(self,'last_resume_poll',0)>=2:
                 self.modules.next_poll=0;self.telemetry.next_poll=0
@@ -918,7 +1009,7 @@ class SidebarPlugin(Badge):
             self.win.u.PostMessageW(self.controller,0x113,1,0)
         elif not pointer_active:
             self.set_hover_tile(None)
-            self.track_hover(False);self.activity_frame=False
+            self.track_hover(False);self.last_mark_strength=None
         return active
 
     def set_hover_cadence(self,milliseconds):
@@ -931,7 +1022,7 @@ class SidebarPlugin(Badge):
         # Opening Details publishes immediately and a visible window gets 2s.
         self.win.u.FindWindowW.argtypes=[W.LPCWSTR,W.LPCWSTR]
         self.win.u.FindWindowW.restype=W.HWND
-        hwnd=self.win.u.FindWindowW('TkTopLevel','侧栏 · 状态中心')
+        hwnd=self.win.u.FindWindowW('TkTopLevel','顶栏 · 状态中心')
         if hwnd and not self.win.u.IsIconic(hwnd):
             from ui_presence import is_companion
             if is_companion(hwnd):return 2
@@ -1032,6 +1123,16 @@ class SidebarPlugin(Badge):
             self.gateway_patch.tick(self.config.get('realtimeMetricsEnabled',True))
         if not self.sync_power_mode():
             if not self.target or not self.win.u.IsWindow(self.target):self.find_target()
+            # OpenCodex normally has focus when the user switches accounts.
+            # On the existing slow tick, wake only for a changed selection.
+            if (not self.test_host and getattr(self,'hwnd',None) and self.target
+                    and self.win.u.IsWindowVisible(self.hwnd) and not self.win.u.IsIconic(self.target)
+                    and self.config.get('quotaAccount') in ('auto','secondary')):
+                if self.check_pool_selection():
+                    self.update_visual()
+                    self.write_status()
+                if getattr(self,'pool_member',None) and self.next_refresh==0 and not self.busy and not self.boundary_busy:
+                    self.refresh()
             self.refresh_composer()
             return
         self.ensure_child_front()
@@ -1120,6 +1221,9 @@ class SidebarPlugin(Badge):
             if write_runtime_json(path,status):self.last_plugin_status=status
 
     def window_proc(self,hwnd,msg,wp,lp):
+        if msg in (0x1A,0x31A,0x320) and self.target:
+            self.read_bar_preferences()
+            self.request_repaint()
         if msg==0x113 and wp==TOOLTIP_MOTION_TIMER and hwnd==getattr(self,'controller',None):
             try:self.paint_tooltip_motion()
             except Exception:
@@ -1133,6 +1237,9 @@ class SidebarPlugin(Badge):
             except Exception:
                 composer.hide();self.log_error()
                 return 0
+        if msg==0x20A and hwnd==self.hwnd and self.bar and self.bar.pages>1:
+            self.flip_page(-1 if C.c_short((wp>>16)&65535).value>0 else 1)
+            return 0
         if msg==0x200 and hwnd in (self.hwnd,self.tooltip):
             # Wake only the existing hover timer, never the network workers.
             motion=getattr(self,'tooltip_motion',None)
@@ -1254,7 +1361,7 @@ class SidebarPlugin(Badge):
                         updated=sync_provider_items(self.config,data)
                         if updated!=self.config:
                             self.config=updated;save_config(updated);self.config_stamp=CONFIG.stat().st_mtime_ns
-                            self.geometry=None
+                            self.geometry=None;self.layout()
                     except Exception:self.config_error='供应商模块同步暂不可用'
                 self.request_repaint()
                 self.update_tooltip();self.write_status()
@@ -1290,8 +1397,8 @@ class SidebarPlugin(Badge):
         import subprocess,sys
         from pathlib import Path
         point=W.POINT();bounds=W.RECT();self.win.u.GetCursorPos(C.byref(point));self.win.u.GetWindowRect(self.hwnd,C.byref(bounds))
-        position=(point.y-bounds.top)/self.scale
-        index=self.index_at(position,len(self.items)-1)
+        index=self.index_at(point.x-bounds.left)
+        if index<0:return
         item=self.items[index]
         self.track_hover(False)
         section='chain' if item['type']=='opencodex_today' else item['type']

@@ -262,10 +262,27 @@ def _account_quota_window(source, percent_key, reset_key, now):
     return {'remaining': _bounded_percent(used), 'resetsAt': reset}
 
 
-def selected_pool_account(root):
+def selected_pool_account(root, *, allow_login=False):
+    """Resolve the operator's selection, never an aggregate or an arbitrary row.
+
+    OpenCodex stores the desktop sign-in as __main__, even if the person
+    signed in using a secondary account. Only auto mode follows that slot.
+    """
     config = _quota_cache_json(root / 'config.json')
     ident = config.get('activeCodexAccountId')
-    accounts = config.get('codexAccounts')
+    accounts = config.get('codexAccounts', [])
+    if allow_login:
+        pinned = config.get('activeCodexAccountPinned')
+        if ident is None:
+            ident = pinned
+        elif pinned is not None and pinned != ident:
+            raise ValueError('Conflicting account selection')
+        if ident == '__main__' or (ident is None and accounts == []):
+            if not isinstance(accounts, list) or any(
+                    isinstance(row, dict) and row.get('id') == '__main__' and row.get('isMain') is not True
+                    for row in accounts):
+                raise ValueError('Ambiguous login account')
+            return {'id': '__main__', 'isMain': True}
     if (not isinstance(accounts, list) or not isinstance(ident, str)
             or not ident.strip() or ident.startswith('__')):
         raise ValueError('No pool account selected')
@@ -276,14 +293,15 @@ def selected_pool_account(root):
 
 
 def fetch_quota(account='main'):
-    """Read main or the currently selected pool member, keyed by its stable ID."""
-    if not isinstance(account, str) or account not in ('main', 'secondary'):
-        raise ValueError('quotaAccount must be main or secondary')
+    """Return the resolved role and its history key, never an 'auto' ledger."""
+    if not isinstance(account, str) or account not in ('auto', 'main', 'secondary'):
+        raise ValueError('Invalid quota account mode')
     root = Path(os.environ.get('OPENCODEX_HOME') or Path.home() / '.opencodex')
     selected_id, plan = '__main__', None
-    if account == 'secondary':
-        member = selected_pool_account(root)
+    if account != 'main':
+        member = selected_pool_account(root, allow_login=account == 'auto')
         selected_id = member['id']
+        account = 'main' if member['isMain'] else 'secondary'
         candidate_plan = member.get('plan')
         # Only publish known plan labels, never arbitrary configuration text.
         if candidate_plan in ('free', 'plus', 'pro', 'prolite', 'team', 'business',
@@ -298,10 +316,18 @@ def fetch_quota(account='main'):
         if live is None:raise
         cache={}
     quotas = cache.get('quotas')
-    selected = live if live is not None else quotas.get(selected_id) if isinstance(quotas, dict) else None
+    cached = quotas.get(selected_id) if isinstance(quotas, dict) else None
+    now = time.time()
+    # The local gateway continues to observe responses inside our five-minute
+    # HTTP throttle. Prefer a newer complete observation of exactly this ID.
+    if live is not None and isinstance(cached, dict):
+        cached_at = _quota_stamp(cached.get('updatedAt'))
+        if (cached_at is not None and (_quota_stamp(live.get('updatedAt')) or 0) < cached_at <= now
+                and _account_quota_window(cached, 'weeklyPercent', 'weeklyResetAt', now)):
+            live = None
+    selected = live if live is not None else cached
     if not isinstance(selected, dict):
         raise ValueError('Selected account quota unavailable')
-    now = time.time()
     updated = _quota_stamp(selected.get('updatedAt'))
     weekly = _account_quota_window(selected, 'weeklyPercent', 'weeklyResetAt', now)
     if weekly is None:

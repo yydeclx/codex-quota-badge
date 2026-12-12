@@ -1,18 +1,18 @@
 {
   "name": "codex-quota-badge",
-  "version": "2.0.1",
-  "description": "可配置的原生侧栏伴随工具：今日 ChatGPT/SKG Token 与周额度",
+  "version": "2.1.0",
+  "description": "在 Windows 客户端顶栏查看本机 Token 用量和所选账号的剩余周额度",
   "author": {
     "name": "Local developer"
   },
   "skills": "./skills/",
   "interface": {
-    "displayName": "Codex 侧栏与内嵌底栏",
-    "shortDescription": "管理侧栏、输入框底栏、Token 和周额度",
-    "longDescription": "本地 Codex 用量伴随工具，提供侧栏和可选的输入框内嵌底栏，支持会话速度、上下文、缓存和周额度显示",
+    "displayName": "Codex 顶栏与内嵌底栏",
+    "shortDescription": "管理顶栏、输入框底栏、Token 和周额度",
+    "longDescription": "顶栏跟随客户端窗口，按 OpenCodex 选中的账号显示周额度。可选的输入框内嵌底栏显示会话速度、上下文和缓存",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [],
-    "defaultPrompt": "查看并管理我的侧栏展示项"
+    "defaultPrompt": "查看并管理我的顶栏展示项"
   }
 }

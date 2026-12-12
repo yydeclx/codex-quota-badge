@@ -2,13 +2,22 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/yydeclx/codex-quota-badge?display_name=tag&sort=semver)](https://github.com/yydeclx/codex-quota-badge/releases/latest) [![Release Downloads](https://img.shields.io/github/downloads/yydeclx/codex-quota-badge/total)](https://github.com/yydeclx/codex-quota-badge/releases)
 
-> 在 Codex 侧栏一眼看到本机用量、周额度、运行状态和重置信号。
+> 在 Windows 客户端顶栏查看本机 Token 用量、所选账号的剩余周额度和会话状态。
 
-Codex Quota Badge 是一个轻量的本地侧栏伴随工具，面向需要同时管理 Codex / OpenCodex 多个 provider、多个设备和原生子代理的开发者。它支持 Windows、Intel Mac 和 Apple Silicon Mac，默认只读取本机数据，不修改 Codex 安装、不读取模型密钥，也不发起模型请求。
+Codex Quota Badge 是一个本地用量工具。Windows 版随 Codex / ChatGPT 桌面窗口显示，支持多个服务来源和原生子代理。Mac 保留独立的简化入口。
 
 [下载最新版本](https://github.com/yydeclx/codex-quota-badge/releases/latest) · [查看更新记录](https://github.com/yydeclx/codex-quota-badge/releases) · [提交问题](https://github.com/yydeclx/codex-quota-badge/issues)
 
-> 当前最新版本：**[v2.0.1](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.0.1)**
+> 当前正式版为 **[v2.1.0](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.1.0)**，可直接[下载普通安装包](https://github.com/yydeclx/codex-quota-badge/releases/download/v2.1.0/codex-quota-badge-2.1.0.zip)。
+
+## v2.1.0 更新
+
+![横向顶栏示例，状态点位于框内](docs/images/toolbar-v2.1.0.png)
+
+- Windows 原侧栏改为横向顶栏。窗口变窄时可用箭头或滚轮翻页，悬停查看详情，右键打开「顶栏管理」
+- 绿点表示运行中，蓝点表示完成未读。进度圆环内的黄点表示出现额度重置信号。图中为示例数据
+- 「自动跟随」显示 OpenCodex 当前选择的登录账号或号池成员的周额度。切换时会核对账号，丢弃旧请求结果，保持请求路由不变
+- 新装默认跟随。升级会保留原有账号选项和样式，如需启用请到「顶栏管理 → 行为与服务 → 额度与刷新」选择「自动跟随」并保存
 
 ## v2.0.1 更新
 
@@ -92,7 +101,7 @@ Codex Quota Badge 是一个轻量的本地侧栏伴随工具，面向需要同�
 | 本机归因 | 结合额度采样和本机活动估算本机与其他设备的消耗 |
 | 管理与更新 | 模块排序、布局微调、样式预览和 GitHub Release 自动更新 |
 
-在「侧栏管理 → 外观与布局 → 底栏样式」开启「显示底栏」并保存。底栏通过原内嵌启动链挂载在客户端页面 DOM 内、输入框工具栏的模型选择器左侧，与页面一起排版，不使用 native-child 覆盖式底栏，也不新增快捷图标。摘要跟随 Codex 中当前选中的本机会话，悬停或点击可展开明细和查看逐轮统计。也可以在「模块与顺序」中管理旧的会话用量模块。
+在「顶栏管理 → 外观与布局 → 底栏样式」开启「显示底栏」并保存。底栏通过原内嵌启动链挂载在客户端页面 DOM 内、输入框工具栏的模型选择器左侧，与页面一起排版。摘要跟随 Codex 中当前选中的本机会话，悬停或点击可展开明细和查看逐轮统计。也可以在「模块与顺序」中管理旧的会话用量模块。
 
 上下文占用来自最近一次上下文计数，缓存命中率按缓存读取量除以输入量计算。用量读自本机 Codex 会话记录。匹配到 OpenCodex 请求日志时会显示首字和最终生成速度。实时速度仅展示上游提供的真实指标；读不到时保留上一轮速度，不使用估算值。没有来源的指标显示为「—」。
 
@@ -102,17 +111,11 @@ DOM guard 在登录时使用原 `inline-supervisor.ps1` / `start-inline.ps1` 托
 
 ## 预览
 
-### 侧栏状态
-
-![侧栏额度与运行状态](docs/images/current-sidebar.png)
-
-侧栏模块保持紧凑，运行指示、完成未读和额度状态彼此独立；多个 provider 或子代理并行时可以同时观察。
-
 ### 管理窗口
 
-![侧栏管理窗口](docs/images/manager-modern-0.png)
+![旧版管理窗口](docs/images/manager-modern-0.png)
 
-管理窗口支持模块开关、排序、模块间距、底部留白、水平偏移、Token 样式和周额度样式预览。
+管理窗口支持模块开关、排序、模块间距、顶部留白、水平偏移、Token 样式和周额度样式预览。下方及本节截图展示旧版界面。
 
 ### 周额度与重置监测
 
@@ -127,16 +130,16 @@ DOM guard 在登录时使用原 `inline-supervisor.ps1` / `start-inline.ps1` 托
 ## 快速安装
 
 1. 打开[最新 Release](https://github.com/yydeclx/codex-quota-badge/releases/latest)
-2. 下载对应平台的 ZIP 包并解压到固定目录
-3. Windows 运行 ~install.ps1~ 或 ~start.ps1~
-4. 打开 Codex，侧栏会自动附着到主窗口
-5. 右键侧栏进入“侧栏管理”，调整模块和位置
+2. 下载 `codex-quota-badge-2.1.0.zip`，首次安装请解压到固定目录。已有安装请按[更新步骤](PORTABLE-INSTALL.md#安全更新)操作
+3. 在 Windows 上使用 PowerShell 7 运行 `./install.ps1`，已安装可用 `./start.ps1` 启动
+4. 打开客户端，顶栏会附着到主窗口顶部
+5. 右键顶栏进入「顶栏管理」，调整模块和位置
 
 Windows 脚本使用 PowerShell 7。首次安装、跨电脑配置和更新保留规则请参考 [PORTABLE-INSTALL.md](PORTABLE-INSTALL.md)。
 
 ## 配置示例
 
-~sidebar-config.json~ 控制模块顺序和布局：
+`sidebar-config.json` 控制模块顺序和布局。
 
 ~~~json
 {
@@ -145,8 +148,10 @@ Windows 脚本使用 PowerShell 7。首次安装、跨电脑配置和更新保�
     {"id": "provider_abc", "type": "opencodex_today", "provider": "ABC", "label": "ABC", "enabled": true, "gapAfter": 3},
     {"id": "weekly_quota", "type": "weekly_quota", "label": "周额度", "enabled": true, "gapAfter": 0}
   ],
-  "quotaStyle": "01",
-  "bottomOffset": 82,
+  "quotaAccount": "auto",
+  "style": "01",
+  "quotaStyle": "02",
+  "topOffset": 3,
   "horizontalOffset": 0,
   "activityEnabled": true
 }
@@ -154,12 +159,13 @@ Windows 脚本使用 PowerShell 7。首次安装、跨电脑配置和更新保�
 
 | 字段 | 作用 |
 | --- | --- |
-| ~items~ | 模块顺序、显示名称和启用状态 |
-| ~refreshSeconds~ | 本机用量刷新间隔，范围 30–3600 秒 |
-| ~quotaStyle~ | 周额度显示样式 |
-| ~bottomOffset~ | 侧栏底部留白 |
-| ~horizontalOffset~ | 适配不同侧栏宽度的左右偏移 |
-| ~activityEnabled~ | 开关运行绿点和活动状态读取 |
+| `items` | 顶栏从左到右的模块顺序、显示名称和启用状态 |
+| `refreshSeconds` | 本机用量刷新间隔，范围 30–3600 秒 |
+| `quotaAccount` | `auto` 跟随 OpenCodex，`main` 固定显示登录账号，`secondary` 仅显示当前选中的号池成员 |
+| `style` / `quotaStyle` | Token 与周额度显示样式 |
+| `topOffset` | 顶部留白 0–6 DIP，默认 3 DIP |
+| `horizontalOffset` | 水平偏移 −40 到 40 DIP，顶栏会避开菜单和窗口按钮 |
+| `activityEnabled` | 开关会话状态点和活动状态读取 |
 
 ## 数据口径与隐私
 
@@ -202,13 +208,13 @@ python -m py_compile *.py
 
 安装在 `Program Files` 等受保护目录时，Windows 可能要求管理员授权。自动维护遇到拒绝写入会记录 `permission-required` 并退避，不弹循环授权框、不修改 ACL，也不会绕过系统权限。此时可在管理员终端、插件目录执行 `python gateway_patch.py --install`。因此自动安装同时要求有匹配补丁和目标目录写入权限。
 
-### 侧栏没有显示
+### 顶栏没有显示
 
-运行 ~start.ps1~，确认 Codex 主窗口已经打开；也可以运行 ~manage.ps1~，在管理窗口中点击“启动 / 恢复侧栏”。
+确认主窗口已打开，运行 `./start.ps1` 或在 `./manage.ps1` 的「行为与服务」中点击「启动 / 恢复顶栏」。窗口过窄时请先拉宽窗口，为顶栏留出空间。
 
 ### 额度显示为破折号
 
-破折号表示读取失败、数据过期或当前没有可用结果。插件会优先保留上一次成功数据，避免休眠后短暂闪烁为破折号。
+先确认 OpenCodex 选中的账号有有效周额度，并检查「顶栏管理 → 行为与服务 → 额度与刷新」。若希望同时支持登录账号和号池成员，请选「自动跟随」。刚切换账号或读数无效时会显示「—」，避免误用其他账号的余额。
 
 ### 其他电脑没有自动更新
 
@@ -216,14 +222,14 @@ python -m py_compile *.py
 
 ### 高 DPI 下位置不齐
 
-在“侧栏管理 → 外观与布局”中调整“水平偏移”和“底部留白”。正数向右移动，负数向左移动。
+在「顶栏管理 → 外观与布局」中调整「水平偏移」和「顶部留白」。正数向右移动，负数向左移动。
 
 ## 相关文档
 
 - [便携版安装与跨电脑更新](PORTABLE-INSTALL.md)
 - [功能验收记录](FEATURES-QA.md)
 - [活动状态实现说明](ACTIVITY-IMPLEMENTATION.md)
-- [侧栏管理技能说明](skills/sidebar-management/SKILL.md)
+- [顶栏管理技能说明](skills/sidebar-management/SKILL.md)
 - [所有 Releases](https://github.com/yydeclx/codex-quota-badge/releases)
 
 ## 免责声明

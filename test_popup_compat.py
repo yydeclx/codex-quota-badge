@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock,patch
 
 from native_badge import Badge
-from sidebar_plugin import SidebarPlugin
+from sidebar_plugin import SidebarPlugin,top_bar,NEXT_PAGE
 from sidebar_compat import CompatibleSidebar
 
 
@@ -42,16 +42,15 @@ class PopupLayoutTests(unittest.TestCase):
             for offset in (0,13,-17):
                 with self.subTest(dpi=dpi,offset=offset):
                     b=self.make(dpi,offset);b.layout();s=dpi/96
-                    expected=(284+round((6+offset)*s)-round(3*s),
-                              216+1590-round(100*s)-round(102*s),round(40*s),round(102*s))
+                    expected=(284+round((334+offset)*s),216+round(3*s),round(210*s),round(30*s))
                     self.assertEqual(b.geometry,expected)
                     self.assertEqual(b.layout_events,1);b.request_repaint.assert_called_once()
                     self.assertEqual(b.win.u.SetWindowPos.call_args.args[-1],0x54)
                     child=self.make(dpi,offset,SidebarPlugin);child.layout()
                     self.assertEqual(child.geometry,(expected[0]-284,expected[1]-216,*expected[2:]))
                     child.win.u.ClientToScreen.assert_not_called()
-        b=self.make();b.layout();self.assertEqual(b.geometry,(316,1402,80,204))
-        b.config['horizontalOffset']=14;b.layout();self.assertEqual(b.geometry[0],318)
+        b=self.make();b.layout();self.assertEqual(b.geometry,(978,222,420,60))
+        b.config['horizontalOffset']=14;b.layout();self.assertEqual(b.geometry[0],980)
 
     def test_geometry_cached_only_after_success_and_retry_has_no_extra_timer(self):
         for failure in ('GetClientRect','ClientToScreen','SetWindowPos'):
@@ -62,7 +61,7 @@ class PopupLayoutTests(unittest.TestCase):
                 b.request_repaint.assert_not_called()
                 if failure!='SetWindowPos':u.SetWindowPos.assert_not_called()
                 operation.side_effect=original;b.layout()
-                self.assertEqual(b.geometry,(316,1402,80,204));self.assertEqual(b.layout_events,1)
+                self.assertEqual(b.geometry,(978,222,420,60));self.assertEqual(b.layout_events,1)
                 u.SetWindowPos.reset_mock();b.request_repaint.reset_mock()
                 b.layout();u.SetWindowPos.assert_not_called();b.request_repaint.assert_not_called()
                 u.SetTimer.assert_not_called()
@@ -86,7 +85,7 @@ class PopupLayoutTests(unittest.TestCase):
     def test_host_movement_uses_screen_origin_including_negative_monitor(self):
         b=self.make();b.layout();b.origin=(-1600,-300)
         b.window_event(None,0x800B,b.target,0,0,0,0)
-        self.assertEqual(b.geometry,(-1568,886,80,204))
+        self.assertEqual(b.geometry,(-906,-294,420,60))
         self.assertEqual(b.layout_events,2)
 
     def test_minimize_hidden_and_empty_restore_without_geometry_change(self):
@@ -106,16 +105,69 @@ class PopupLayoutTests(unittest.TestCase):
                 self.assertTrue(b.visible);self.assertEqual(b.geometry,before)
                 self.assertEqual(b.layout_events,2)
 
-    def test_dynamic_rows_quota_style_and_negative_spacing_preserved(self):
+    def test_quota_styles_fit_same_title_bar_and_negative_gap(self):
         b=self.make();b.config['items'][1]['type']='weekly_quota'
-        for style in ('01','02','17'):
+        for style,width in (('01',44),('02',70),('17',116)):
             b.config['quotaStyle']=style;b.config['items'][0]['gapAfter']=-2
-            b.layout();expected=round((b.row_top(2)+b.item_height(b.items[-1]))*2)
-            self.assertEqual(b.geometry[3],expected)
-            self.assertEqual(b.geometry[2],80)
+            b.layout()
+            self.assertEqual(b.geometry[2:],(2*(140+width-2),60))
+            self.assertEqual([b.index_at(x) for x in (70,136+width,206+2*width)],[0,1,2])
+
+    def test_narrow_host_protects_menu_and_caption_buttons_and_allows_paging(self):
+        b=self.make()
+        for scale in (1,1.25,1.5,1.75,2):
+            for width in (510,560,610,735,1150):
+                seen=[]
+                first=top_bar(b.items,b.config,round(width*scale),scale)
+                for page in range(first.pages):
+                    bar=top_bar(b.items,b.config,round(width*scale),scale,page)
+                    x,y,w,h=bar.geometry
+                    self.assertGreaterEqual(x,round(304*scale))
+                    self.assertLessEqual(x+w,round(width*scale)-round(146*scale))
+                    self.assertLessEqual(y+h,round(36*scale))
+                    for i,left,right in bar.cells:
+                        self.assertEqual(bar.hit((left+right)//2),i)
+                        if i!=NEXT_PAGE:seen.append(i)
+                    if bar.pages>1:self.assertEqual(bar.hit(w-1),NEXT_PAGE)
+                self.assertEqual(seen,[0,1,2])
+
+    def test_live_resize_pages_without_repositioning_an_unchanged_child(self):
+        b=self.make(kind=SidebarPlugin);b.layout()
+        def narrow(hwnd,out):
+            out._obj.right=1120;out._obj.bottom=900;return True
+        b.win.u.GetClientRect.side_effect=narrow
+        b.window_event(None,0x800B,b.target,0,0,0,0)
+        self.assertGreater(b.bar.pages,1)
+        b.request_repaint.reset_mock();b.flip_page(1)
+        self.assertEqual(b.bar.page,1)
+        b.request_repaint.assert_called_once()
+        b.win.u.SetWindowPos.reset_mock()
+        b.window_event(None,0x800B,b.target,0,0,0,0)
+        b.win.u.SetWindowPos.assert_not_called()
 
     def test_popup_never_runs_child_z_order_repair(self):
         b=self.make();b.ensure_child_front();b.win.u.SetWindowPos.assert_not_called()
+
+    def test_same_y_routes_click_details_and_menu_to_the_correct_column(self):
+        b=self.make();b.layout()
+        for i,item in enumerate(b.items):item['provider']='source'+str(i)
+        b.open_tooltip=MagicMock();b.publish_details=MagicMock();b.hover_item=None
+        def bounds(hwnd,out):
+            out._obj.left,out._obj.top=b.geometry[:2]
+            return True
+        def cursor(out):
+            out._obj.x=b.geometry[0]+x
+            out._obj.y=b.geometry[1]+30
+            return True
+        b.win.u.GetWindowRect.side_effect=bounds;b.win.u.GetCursorPos.side_effect=cursor
+        with patch('sidebar_modules.atomic_json') as request,patch('subprocess.Popen') as launch,patch('interaction_runtime.trace'):
+            for i,x in enumerate((70,210,350)):
+                b.show_item_card()
+                self.assertEqual(b.hover_item,str(i))
+                b.open_details()
+                self.assertEqual(request.call_args.args[1]['provider'],'source'+str(i))
+                b.context_menu(b.hwnd,0)
+                self.assertEqual(launch.call_args.args[0][-1],str(i))
 
 
 class PopupInputTests(unittest.TestCase):

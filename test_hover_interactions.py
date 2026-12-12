@@ -4,7 +4,7 @@ from ctypes import wintypes as W
 from types import SimpleNamespace
 from unittest.mock import patch
 from hover_panel import render_panel
-from sidebar_plugin import SidebarPlugin
+from sidebar_plugin import SidebarPlugin,top_bar
 from tooltip_card import render_usage_card
 
 class HoverTests(unittest.TestCase):
@@ -13,8 +13,9 @@ class HoverTests(unittest.TestCase):
         b.scale=scale;b.tooltip=1;b.hwnd=2;b.target=3
         b.config={'items':[{'id':'skg','type':'opencodex_today','enabled':True}]}
         b.compact_rows=SimpleNamespace(hidden=set());b.hover_item='skg'
+        b.bar=top_bar(b.items,b.config,round(1000*scale),scale)
         rects={1:(0,0,round(240*scale),round(300*scale)),
-               2:(110,500,110+round(34*scale),500+round(34*scale)),3:host}
+               2:(450,104,450+round(70*scale),104+round(30*scale)),3:host}
         moves=[]
         def get_rect(hwnd,out):
             r=C.cast(out,C.POINTER(W.RECT)).contents
@@ -31,9 +32,8 @@ class HoverTests(unittest.TestCase):
                 b,rects,moves=self.positioned_card(scale)
                 b.position_tooltip()
                 self.assertEqual(len(moves),1)
-                expected=max(100+round(8*scale),min(500+round(17*scale)-round(300*scale)//2,
-                                                   900-round(300*scale)-round(8*scale)))
-                self.assertEqual(rects[1][1],expected)
+                self.assertEqual(rects[1][1],rects[2][3]+round(6*scale))
+                self.assertLessEqual(rects[1][2],rects[3][2]-round(6*scale))
                 for _ in range(20):b.position_tooltip()
                 self.assertEqual(len(moves),1,'Realtime repaint must not move a stationary popup')
 
@@ -42,9 +42,10 @@ class HoverTests(unittest.TestCase):
         b.position_tooltip();moves.clear()
         x,y,_,_=rects[1];rects[1]=(x,y,x+260,y+420)
         rects[3]=(100,100,400,700)
+        rects[2]=(330,104,400,134)
         b.position_tooltip()
         self.assertEqual(len(moves),1)
-        self.assertEqual(rects[1],(132,272,392,692))
+        self.assertEqual(rects[1],(134,140,394,560))
 
     def test_hitboxes_all_dpi(self):
         for scale in (1,1.25,1.5,2,2.5):

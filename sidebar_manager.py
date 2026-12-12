@@ -82,7 +82,7 @@ class Manager:
         prepare_identity()
         from version import PLUGIN_VERSION
         self.plugin_version=PLUGIN_VERSION
-        self.root=tk.Tk();self.root.withdraw();self.root.title('侧栏管理');self.root.iconbitmap(str(ROOT/'codex-monochrome.ico'))
+        self.root=tk.Tk();self.root.withdraw();self.root.title('顶栏管理');self.root.iconbitmap(str(ROOT/'codex-monochrome.ico'))
         self.root.update_idletasks();self.s=(self.win.u.GetDpiForWindow(self.root.winfo_id()) or 96)/96
         self.root.geometry(f'{self.px(800)}x{min(self.px(610),self.root.winfo_screenheight()-self.px(70))}')
         self.root.minsize(self.px(800),self.px(510));self.root.configure(bg=self.BG)
@@ -105,7 +105,7 @@ class Manager:
         shell=tk.Frame(self.root,bg=self.BG,padx=self.px(20),pady=self.px(16));shell.pack(fill='both',expand=True)
         self.nav_frame=tk.Frame(shell,bg=self.BG,width=self.px(148));self.nav_frame.pack(side='left',fill='y',padx=(0,self.px(20)));self.nav_frame.pack_propagate(False)
         title_row=tk.Frame(self.nav_frame,bg=self.BG);title_row.pack(fill='x',padx=self.px(10),pady=(self.px(3),self.px(22)))
-        self.label(title_row,'侧栏管理',17,bold=True).pack(side='left')
+        self.label(title_row,'顶栏管理',17,bold=True).pack(side='left')
         VersionBadge(title_row,f'V{self.plugin_version}',self.font(10,True),self.s,width=54,height=24,radius=12).pack(side='left',padx=(self.px(7),0))
         self.nav=[]
         for index,title in enumerate(('模块与顺序','外观与布局','行为与服务')):
@@ -134,7 +134,7 @@ class Manager:
         for index,page in enumerate(self.pages):
             page.bind('<Configure>',lambda event,i=index:self.sync_page_height(i))
         modules,appearance,settings=self.pages
-        self.heading(modules,'模块与顺序','按侧栏顺序排列 · 关闭开关隐藏，展开可调整间距')
+        self.heading(modules,'模块与顺序','顶栏模块从左到右排列，展开可调整右侧间距')
         summary=tk.Frame(modules,bg=self.BG);summary.pack(fill='x',pady=(0,self.px(8)))
         self.enabled_count=tk.StringVar()
         self.label(summary,'',12,muted=True,textvariable=self.enabled_count).pack(side='left')
@@ -148,7 +148,7 @@ class Manager:
         self.button(actions,text='＋ 功能模块',command=self.add_module).pack(side='left',padx=self.px(8))
         self.style=tk.StringVar(value=self.config['style']);self.quota_style=tk.StringVar(value=self.config.get('quotaStyle','01'))
         self.style_cards=[];self.quota_cards=[]
-        self.heading(appearance,'外观','设置 Token、周额度和底栏样式，调整侧栏位置')
+        self.heading(appearance,'外观','设置 Token、周额度和底栏样式，调整顶栏位置')
         tabs=tk.Frame(appearance,bg=self.BG);tabs.pack(fill='x',pady=(0,self.px(10)))
         self.style_tabs=[];self.style_grids=[]
         for index,title in enumerate(('Token 样式','周额度样式','底栏样式')):
@@ -168,12 +168,12 @@ class Manager:
         self.show_styles(initial_style)
         spacing=self.card(appearance)
         self.label(spacing,'位置与间距',15,bold=True).pack(anchor='w',pady=(0,self.px(6)))
-        self.bottom=tk.IntVar(value=self.config['bottomOffset']);self.gap=tk.IntVar(value=self.config['gap'])
-        self.setting(spacing,'底部留白','数值越小，最下方的额度越往下',self.bottom,45,180,'DIP')
+        self.top=tk.IntVar(value=self.config['topOffset']);self.gap=tk.IntVar(value=self.config['gap'])
+        self.setting(spacing,'顶部留白','默认 3 DIP，数值越大越靠下',self.top,0,6,'DIP')
         self.horizontal=tk.IntVar(value=self.config.get('horizontalOffset',0))
-        self.setting(spacing,'水平偏移','右移为正，左移为负；用于适配不同客户端侧栏宽度',self.horizontal,-40,40,'DIP')
+        self.setting(spacing,'水平偏移','正值右移，负值左移，自动避开两端按钮',self.horizontal,-40,40,'DIP')
         self.setting(spacing,'统一模块间距','正值拉开，负值收紧；保存后统一应用到各模块',self.gap,GAP_MIN,GAP_MAX,'DIP')
-        self.label(appearance,'底部默认 87 DIP；调低时留意帮助按钮和头像的位置',12,muted=True).pack(anchor='w',pady=self.px(8))
+        self.label(appearance,'顶栏空间不足时，点击右箭头或滚动鼠标滚轮翻页',12,muted=True).pack(anchor='w',pady=self.px(8))
         self.heading(settings,'行为与服务','活动提示、数据刷新与本地入口')
         links=self.card(settings)
         line=self.option(links,'服务与快捷入口','管理本地服务检测和快捷打开的地址',bold=True)
@@ -184,7 +184,7 @@ class Manager:
         activity=self.card(settings)
         self.label(activity,'活动与显示',15,bold=True).pack(anchor='w',pady=(0,self.px(10)))
         self.activity_enabled=tk.BooleanVar(value=self.config.get('activityEnabled',True))
-        self.option(activity,'会话状态指示','绿点呼吸：运行中 · 蓝点常亮：完成未读',self.activity_enabled)
+        self.option(activity,'会话状态指示','绿点表示运行中，蓝点表示完成未读',self.activity_enabled)
         self.divider(activity)
         self.realtime_metrics_enabled=tk.BooleanVar(value=self.config.get('realtimeMetricsEnabled',True))
         self.option(activity,'实时用量与速度',('自动使用本机 OpenCodex 提供的实时指标','未连接或接口不支持时，显示已有统计'),self.realtime_metrics_enabled)
@@ -193,11 +193,11 @@ class Manager:
         self.option(activity,'紧凑模式','运行中、待查看为 0 持续 5 秒后隐藏；有任务时恢复',self.compact_mode)
         alert=self.card(settings)
         self.label(alert,'额度与刷新',15,bold=True).pack(anchor='w',pady=(0,self.px(10)))
-        self.quota_account=tk.StringVar(value=self.config.get('quotaAccount','main'))
-        line=self.option(alert,'额度显示账号',('只切换额度展示','不切换请求账号'))
+        self.quota_account=tk.StringVar(value=self.config.get('quotaAccount','auto'))
+        line=self.option(alert,'额度显示账号',('跟随 OpenCodex 的选择','只切换额度展示，不切换请求账号'))
         choices=tk.Frame(line,bg='white');choices.pack(side='right')
-        for value,title in (('main','主账号'),('secondary','号池当前账号')):
-            ttk.Radiobutton(choices,text=title,width=10,value=value,variable=self.quota_account,style='QuotaAccount.TRadiobutton').pack(side='left',padx=(self.px(8),0))
+        for value,title in (('auto','自动跟随'),('main','登录账号'),('secondary','号池当前账号')):
+            ttk.Radiobutton(choices,text=title,width=9,value=value,variable=self.quota_account,style='QuotaAccount.TRadiobutton').pack(side='left',padx=(self.px(6),0))
         self.divider(alert)
         self.alert_enabled=tk.BooleanVar(value=self.config.get('quotaAlertEnabled',False))
         self.option(alert,'周额度提醒','剩余额度达到或低于阈值时提醒，每周期同一阈值只提醒一次',self.alert_enabled)
@@ -206,10 +206,10 @@ class Manager:
         self.divider(alert);self.refresh=tk.IntVar(value=self.config['refreshSeconds'])
         self.setting(alert,'用量刷新频率','默认每 60 秒更新；间隔越长，查询越少',self.refresh,30,3600,'秒')
         recovery=self.card(settings)
-        line=self.option(recovery,'侧栏没有显示？','保留当前设置，重新连接客户端窗口',bold=True)
-        self.button(line,text='启动 / 恢复侧栏',command=self.start).pack(side='right')
+        line=self.option(recovery,'顶栏没有显示？','保留当前设置，重新连接客户端窗口',bold=True)
+        self.button(line,text='启动 / 恢复顶栏',command=self.start).pack(side='right')
         self.label(settings,'用量统计来自本机 OpenCodex，非账号全设备或公司账单总量',12,muted=True).pack(anchor='w',pady=self.px(10))
-        for var in (self.style,self.quota_style,self.composer_style,self.composer_weight,self.quota_account,self.bottom,self.horizontal,self.gap,self.autostart,self.refresh,self.activity_enabled,self.realtime_metrics_enabled,self.compact_mode,self.alert_enabled,self.alert_threshold):var.trace_add('write',self.changed)
+        for var in (self.style,self.quota_style,self.composer_style,self.composer_weight,self.quota_account,self.top,self.horizontal,self.gap,self.autostart,self.refresh,self.activity_enabled,self.realtime_metrics_enabled,self.compact_mode,self.alert_enabled,self.alert_threshold):var.trace_add('write',self.changed)
         self.gap.trace_add('write',self.apply_gap)
         self.ready=True;self.show(initial_page);self.root.protocol('WM_DELETE_WINDOW',self.close)
         set_window_icons(self.root)
@@ -280,10 +280,11 @@ class Manager:
         from PIL import ImageTk
         cards=self.quota_cards if index else self.style_cards
         for code,tile in cards:
-            preview_scale=1.5*self.s
-            if index:
-                from quota_styles import quota_height
-                preview_scale=min(preview_scale,54*self.s/quota_height(code))
+            preview_scale=(1.5 if index else 1.25)*self.s
+            from sidebar_styles import token_width
+            from quota_styles import quota_width
+            width=quota_width(code) if index else token_width(code)
+            preview_scale=min(preview_scale,90*self.s/width)
             key=(index,code,preview_scale)
             if key not in self.preview_cache:
                 self.preview_cache[key]=ImageTk.PhotoImage(preview(code,preview_scale,value=68 if index else '736M',quota=bool(index)),master=self.root)
@@ -420,7 +421,7 @@ class Manager:
             description=MODULES.get(item['type'],('', '每周剩余额度' if item['type']=='weekly_quota' else '今日及历史 Token · '+item.get('provider','')))[1]
             description_label=self.label(text,description,12,muted=True)
             description_label.pack(anchor='w',fill='x',pady=(self.px(2),0))
-            self.label(detail,'下方间距',12,muted=True).pack(side='left',padx=(self.px(25),self.px(8)))
+            self.label(detail,'右侧间距',12,muted=True).pack(side='left',padx=(self.px(25),self.px(8)))
             self.stepper(detail,gap,GAP_MIN,GAP_MAX).pack(side='left')
             self.label(detail,'DIP',12,muted=True).pack(side='left',padx=self.px(6))
             if item['id'] not in ('chatgpt_today','skg_today','weekly_quota'):
@@ -486,7 +487,7 @@ class Manager:
                 if 'composerDisplayEnabled' in snapshot or display!=composer_enabled(snapshot):
                     snapshot['composerDisplayEnabled']=display
             for item,(enabled,gap) in zip(snapshot['items'],self.rows):item.update(enabled=enabled.get(),gapAfter=gap.get())
-            snapshot.update(realtimeMetricsEnabled=self.realtime_metrics_enabled.get(),compactMode=self.compact_mode.get(),quotaAlertEnabled=self.alert_enabled.get(),quotaAlertThreshold=self.alert_threshold.get(),activityEnabled=self.activity_enabled.get(),style=self.style.get(),quotaStyle=self.quota_style.get(),bottomOffset=self.bottom.get(),horizontalOffset=self.horizontal.get(),gap=self.gap.get(),refreshSeconds=self.refresh.get());validate_config(snapshot)
+            snapshot.update(realtimeMetricsEnabled=self.realtime_metrics_enabled.get(),compactMode=self.compact_mode.get(),quotaAlertEnabled=self.alert_enabled.get(),quotaAlertThreshold=self.alert_threshold.get(),activityEnabled=self.activity_enabled.get(),style=self.style.get(),quotaStyle=self.quota_style.get(),topOffset=self.top.get(),horizontalOffset=self.horizontal.get(),gap=self.gap.get(),refreshSeconds=self.refresh.get());validate_config(snapshot)
             previous=sidebar_startup.enabled();desired_autostart=self.autostart.get()
             sidebar_startup.set_enabled(desired_autostart)
             try:save_config(snapshot)
@@ -501,7 +502,7 @@ class Manager:
         if not self.dirty:self.config=snapshot
         try:applied=notify_sidebar()
         except Exception:applied=False  # Config has already been committed.
-        self.message.set('已保存 · 仍有未保存的更改' if self.dirty else '已保存并应用' if applied else '已保存 · 侧栏将在下次启动应用')
+        self.message.set('已保存 · 仍有未保存的更改' if self.dirty else '已保存并应用' if applied else '已保存 · 顶栏将在下次启动应用')
     def start(self):
         subprocess.Popen([r'C:\Program Files\PowerShell\7\pwsh.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(ROOT/'start.ps1')],creationflags=subprocess.CREATE_NO_WINDOW)
         self.message.set('已请求启动，已有实例时不会重复创建')
@@ -522,7 +523,7 @@ def run_manager(quota=False):
     try:
         if exists:
             for _ in range(20):
-                hwnd=user.FindWindowW('TkTopLevel','侧栏管理')
+                hwnd=user.FindWindowW('TkTopLevel','顶栏管理')
                 if hwnd:
                     user.ShowWindow(hwnd,9);user.SetForegroundWindow(hwnd);return
                 time.sleep(.05)

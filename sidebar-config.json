@@ -2,10 +2,14 @@
   "shortcuts": [],
   "services": [],
   "refreshSeconds": 60,
+  "quotaAccount": "auto",
+  "style": "01",
+  "quotaStyle": "02",
+  "topOffset": 3,
   "items": [
     {
       "enabled": true,
-      "gapAfter": 3,
+      "gapAfter": -2,
       "id": "chatgpt_today",
       "provider": "openai",
       "label": "ChatGPT",

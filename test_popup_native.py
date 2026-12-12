@@ -66,7 +66,7 @@ from ctypes import wintypes as W
 from pathlib import Path
 from native_badge import Win
 w=Win();h=w.u.CreateWindowExW(0x08000080,'STATIC','Quota isolated test host',
-    0x90000000,-20000,-20000,900,1600,None,None,w.instance,None)
+    0x90000000,-20000,-20000,2200,1600,None,None,w.instance,None)
 if not h:raise C.WinError(C.get_last_error())
 Path(sys.argv[1]).write_text(str(h))
 w.u.PeekMessageW.argtypes=[C.POINTER(W.MSG),W.HWND,W.UINT,W.UINT,W.UINT]
@@ -95,7 +95,7 @@ finally:
             self.assertTrue(w.u.GetWindowLongPtrW(b.hwnd,-16)&0x80000000)
             self.assertFalse(w.u.GetWindowLongPtrW(b.hwnd,-20)&8)
             rect=W.RECT();self.assertTrue(w.u.GetClientRect(b.hwnd,C.byref(rect)))
-            self.assertEqual(rect.right,round(40*b.scale))
+            self.assertEqual((rect.right,rect.bottom),(round(120*b.scale),round(30*b.scale)))
             present(b)
             self.assertEqual(b.alpha_surface.size,(rect.right,rect.bottom))
             # The real style renderer has visible ink inside both added gutters.
@@ -107,8 +107,8 @@ finally:
             # object's pointer/foreground inputs. The window root check, hover
             # threshold, production card renderer/upload/show and clicks are real.
             def cursor(out):
-                out._obj.x=b.geometry[0]+round(10*b.scale)
-                out._obj.y=b.geometry[1]+round(45*b.scale)
+                out._obj.x=b.geometry[0]+round(98*b.scale)
+                out._obj.y=b.geometry[1]+round(15*b.scale)
                 return True
             with patch.object(w.u,'GetCursorPos',side_effect=cursor), \
                  patch.object(w.u,'GetForegroundWindow',return_value=host), \
@@ -121,8 +121,9 @@ finally:
                 initial=W.RECT();w.u.GetWindowRect(b.tooltip,C.byref(initial))
                 pump_until(lambda:b.tooltip_motion is None)
                 settled=W.RECT();w.u.GetWindowRect(b.tooltip,C.byref(settled))
-                self.assertEqual(initial.top,settled.top)
-                self.assertGreater(settled.left,initial.left)
+                self.assertEqual(initial.left,settled.left)
+                self.assertGreater(settled.top,initial.top)
+                self.assertGreater(settled.top,b.geometry[1]+rect.bottom)
                 self.assertTrue(w.u.IsWindowVisible(b.tooltip))
                 b.track_hover(False)
                 self.assertFalse(b.tooltip_active)
@@ -150,7 +151,7 @@ finally:
                     b.open_tooltip();b.track_hover(False)
                     self.assertFalse(w.u.IsWindowVisible(b.tooltip))
             before=b.geometry;hook_events.clear()
-            self.assertTrue(w.u.SetWindowPos(host,None,-19800,-19900,900,1600,0x14))
+            self.assertTrue(w.u.SetWindowPos(host,None,-19800,-19900,2200,1600,0x14))
             pump_until(lambda:b.geometry[:2]==(before[0]+200,before[1]+100))
             self.assertIn((0x800B,host),hook_events)
             events=b.layout_events;b.layout();self.assertEqual(b.layout_events,events)

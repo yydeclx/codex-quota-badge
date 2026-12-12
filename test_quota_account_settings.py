@@ -20,11 +20,11 @@ def sample_config():
 
 
 class QuotaAccountValidationTests(unittest.TestCase):
-    def test_missing_account_defaults_to_main(self):
-        self.assertEqual(validate_config(sample_config())['quotaAccount'], 'main')
+    def test_missing_account_defaults_to_auto(self):
+        self.assertEqual(validate_config(sample_config())['quotaAccount'], 'auto')
 
-    def test_both_accounts_are_accepted(self):
-        for account in ('main', 'secondary'):
+    def test_auto_and_fixed_modes_are_accepted(self):
+        for account in ('auto','main', 'secondary'):
             with self.subTest(account=account):
                 config=dict(sample_config(), quotaAccount=account)
                 self.assertEqual(validate_config(config)['quotaAccount'], account)
@@ -77,29 +77,29 @@ class QuotaAccountManagerTests(unittest.TestCase):
         button.invoke()
         self.assertTrue(button.instate(['selected']))
 
-    def test_legacy_config_initializes_main_without_dirty_or_write(self):
+    def test_legacy_config_initializes_auto_without_dirty_or_write(self):
         before=self.path.read_bytes()
         manager=self.manager()
-        self.assertEqual(manager.quota_account.get(), 'main')
+        self.assertEqual(manager.quota_account.get(), 'auto')
         self.assertFalse(manager.dirty)
         self.assertEqual(manager.edit_revision, 0)
         self.assertEqual(self.path.read_bytes(), before)
         labels=[str(widget.cget('text')) for widget in self.widgets(manager.pages[2])
                 if 'text' in widget.keys()]
-        for text in ('额度显示账号', '主账号', '号池当前账号', '只切换额度展示', '不切换请求账号'):
+        for text in ('额度显示账号', '自动跟随', '登录账号', '号池当前账号', '只切换额度展示，不切换请求账号'):
             self.assertIn(text, labels)
 
-    def test_legacy_save_persists_main(self):
+    def test_legacy_save_persists_auto(self):
         manager=self.manager()
         self.assertTrue(manager.save())
-        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['quotaAccount'], 'main')
+        self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['quotaAccount'], 'auto')
         self.assertFalse(manager.dirty)
         self.mode.assert_not_called()
 
     def test_control_roundtrip_preserves_other_settings_and_restores_selection(self):
         manager=self.manager()
         baseline=load_config()
-        for title, account in (('号池当前账号', 'secondary'), ('主账号', 'main'), ('号池当前账号', 'secondary')):
+        for title, account in (('号池当前账号', 'secondary'), ('登录账号', 'main'), ('自动跟随', 'auto')):
             with self.subTest(account=account):
                 before=self.path.read_bytes()
                 revision=manager.edit_revision
@@ -113,7 +113,7 @@ class QuotaAccountManagerTests(unittest.TestCase):
                 self.assertEqual(load_config(), dict(baseline, quotaAccount=account))
                 self.assertEqual(manager.config['quotaAccount'], account)
         reopened=self.manager()
-        self.assertEqual(reopened.quota_account.get(), 'secondary')
+        self.assertEqual(reopened.quota_account.get(), 'auto')
         self.assertFalse(reopened.dirty)
         self.assertEqual(self.notify.call_count, 3)
         self.mode.assert_not_called()
@@ -146,9 +146,9 @@ class QuotaAccountManagerTests(unittest.TestCase):
         with patch.object(Path, 'replace', side_effect=OSError('atomic write failed')):
             self.assertFalse(manager.save())
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(load_config()['quotaAccount'], 'main')
+        self.assertEqual(load_config()['quotaAccount'], 'auto')
         self.assertEqual(manager.quota_account.get(), 'secondary')
-        self.assertEqual(manager.config['quotaAccount'], 'main')
+        self.assertEqual(manager.config['quotaAccount'], 'auto')
         self.assertTrue(manager.dirty)
         self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
         self.notify.assert_not_called()

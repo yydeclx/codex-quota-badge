@@ -71,9 +71,9 @@ def validate_config(config):
     for key in ('compactMode','quotaAlertEnabled'):
         config.setdefault(key,False)
         if not isinstance(config[key],bool):raise ValueError('Invalid '+key)
-    config.setdefault('quotaAccount','main')
-    if not isinstance(config['quotaAccount'],str) or config['quotaAccount'] not in ('main','secondary'):
-        raise ValueError('额度显示账号请选择主账号或号池当前账号')
+    config.setdefault('quotaAccount','auto')
+    if not isinstance(config['quotaAccount'],str) or config['quotaAccount'] not in ('auto','main','secondary'):
+        raise ValueError('额度显示账号请选择自动跟随、登录账号或号池当前账号')
     config.setdefault('quotaAlertThreshold',20)
     if type(config['quotaAlertThreshold']) is not int or not 1<=config['quotaAlertThreshold']<=100:
         raise ValueError('额度提醒阈值请输入 1–100 的整数')
@@ -91,7 +91,8 @@ def validate_config(config):
     for key,catalog in (('composerStyle',COMPOSER_STYLES),('composerWeight',COMPOSER_WEIGHTS)):
         config.setdefault(key,catalog[0][0])
         if config[key] not in tuple(code for code,_ in catalog):raise ValueError('无效的底栏样式或字重')
-    for key,default,low,high in [('gap',0,GAP_MIN,GAP_MAX),('bottomOffset',87,45,180),('horizontalOffset',0,-40,40)]:
+    for key,default,low,high in [('gap',0,GAP_MIN,GAP_MAX),('bottomOffset',87,45,180),
+                                 ('topOffset',3,0,6),('horizontalOffset',0,-40,40)]:
         config[key]=int(config.get(key,default))
         if not low<=config[key]<=high: raise ValueError('Invalid '+key)
     for item in config['items']:
