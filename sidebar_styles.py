@@ -10,8 +10,11 @@ STYLES = {'01':'横向细框','02':'纯数字','03':'无标签胶囊','04':'浅�
 BAR_HEIGHT = 30
 MODULE_WIDTH = 44
 VALUE_SIZE = 12.5
-LABEL_SIZE = 10.75
-PAIR_GAP = 8.5
+TOKEN_SIZE = 11.5
+LABEL_SIZE = 10
+TOKEN_SLOT = 30  # Three digits and the widest unit (M) in Segoe UI Semibold.
+LABEL_SLOT = 21
+PAIR_GAP = 8
 FRAME_INSET = 5.5
 FRAME_TOP = 3.5
 FRAME_RADIUS = 7
@@ -124,29 +127,22 @@ def item_width(kind, config):
 
 
 def _pair(tile, label, value, style, ink):
-    # Measure label and counter as a pair. "PVT 0" and "OCX 828K" have the
-    # same inner gap, while the tile and its hit target keep a fixed width.
+    # Fixed columns keep the label and indicator still across 999K -> 1M.
+    # Only a long custom provider name may need fitting or ellipsis.
     short = style=='07'
     if short:
         label=label[:1]
     gap=9 if style=='05' else PAIR_GAP
     padding=3 if style=='05' else 0
-    capacity=tile.width-(21 if style=='01' else 14)-gap-2*padding
-    label_size=10 if short else LABEL_SIZE
-    label_width=16 if short else min(tile.measure(label,label_size,True),22)
-    value_size=tile.fit(value,capacity-label_width,VALUE_SIZE,True,minimum=9.5)
-    value_width=tile.measure(value,value_size,True)
-    room=capacity-value_width
-    if not short:
-        label_size=tile.fit(label,room,label_size,True,minimum=9)
-        if tile.measure(label,label_size,True)>room:
-            while len(label)>1 and tile.measure(label+'…',label_size,True)>room:
-                label=label[:-1]
-            label+='…'
-        label_width=tile.measure(label,label_size,True)
-    pair_width=label_width+gap+value_width+2*padding
+    label_width=16 if short else LABEL_SLOT
+    label_size=tile.fit(label,label_width,LABEL_SIZE,True,minimum=9)
+    if tile.measure(label,label_size,True)>label_width:
+        while len(label)>1 and tile.measure(label+'…',label_size,True)>label_width:
+            label=label[:-1]
+        label+='…'
+    pair_width=label_width+gap+TOKEN_SLOT+2*padding
     left=tile.cx-pair_width/2
-    number=left+label_width+gap+padding+value_width/2
+    number=left+label_width+gap+padding+TOKEN_SLOT/2
     if style=='01':
         tile.frame()
     if short:
@@ -155,8 +151,8 @@ def _pair(tile, label, value, style, ink):
         tile.box(left+label_width+padding,6.5,left+pair_width,23.5,5,outline=tile.c.track)
     if style=='10':
         tile.line([(left,22),(left+label_width,22)],tile.c.track,1)
-    tile.text(left+label_width/2,label,label_size,color=tile.c.label,y=15.35)
-    tile.text(number,value,value_size,color=ink)
+    tile.text(left+label_width/2,label,label_size,color=tile.c.label,y=15.5)
+    tile.text(number,value,TOKEN_SIZE,color=ink)
     # The indicator has its own slot between the two text runs. It can appear
     # or disappear without moving a glyph or touching the frame.
     return left+label_width+padding+gap/2
@@ -172,9 +168,8 @@ def token_art(scale, label, value, style, dark=False):
         mark_x=_pair(t,label,value,style,ink)
     elif style=='08' and value[-1:] in ('K','M','B'):
         unit=t.measure(value[-1],9.5,True)
-        size=t.fit(value[:-1],30-unit,VALUE_SIZE,True)
-        digits=t.measure(value[:-1],size,True)
-        t.text(30-(unit+1)/2,value[:-1],size)
+        digits=t.measure(value[:-1],TOKEN_SIZE,True)
+        t.text(30-(unit+1)/2,value[:-1],TOKEN_SIZE)
         t.text(30+(digits+1)/2,value[-1],9.5,y=16,color=c.label)
     else:
         if style=='03':
@@ -185,7 +180,7 @@ def token_art(scale, label, value, style, dark=False):
             t.line([(10,22.5),(44,22.5)],c.track,1)
         if style=='09':
             t.line([(7,10),(7,20)],c.label,1.5)
-        t.text(30,value,color=ink,width=28)
+        t.text(30,value,TOKEN_SIZE,color=ink)
     return t.done(),mark_x
 
 

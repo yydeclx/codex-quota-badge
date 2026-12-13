@@ -1,8 +1,9 @@
 """Pixel checks for the same in-frame artwork used by the Windows toolbar."""
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 from quota_styles import QUOTA_STYLES, quota_image
 from sidebar_plugin import SidebarPlugin, top_bar
 from sidebar_styles import STYLES, preview, token_art
@@ -21,9 +22,38 @@ def changes(a,b):
 
 
 class ToolbarRendering(unittest.TestCase):
+    def test_token_font_and_baseline_do_not_depend_on_digits_or_provider(self):
+        draw_text=ImageDraw.ImageDraw.text
+        def record(draw,xy,text,*args,**kwargs):
+            if text[0].isdigit():
+                metrics.add((kwargs['font'].size,xy[1]))
+            return draw_text(draw,xy,text,*args,**kwargs)
+
+        with patch.object(ImageDraw.ImageDraw,'text',record):
+            for s in SCALES:
+                metrics=set()
+                for style in STYLES:
+                    for label,value in [('OCX','288K'),('PVT','10M'),('GPT','729M'),
+                                        ('SKG','0'),('GPT','9M'),('GPT','999B')]:
+                        # Bypass the raster cache to inspect the actual drawing calls.
+                        token_art.__wrapped__(s,label,value,style)
+                self.assertEqual(len(metrics),1,(s,metrics))
+
+    def test_counter_changes_keep_label_and_indicator_in_place(self):
+        for s in SCALES:
+            for style in ('01','05','07','10'):
+                base,center=token_art(s,'OCX','0',style)
+                for value in ('—','999','1K','10M','288K','999M'):
+                    with self.subTest(scale=s,style=style,value=value):
+                        tile,mark=token_art(s,'OCX',value,style)
+                        self.assertEqual(center,mark)
+                        self.assertEqual(tile.size,base.size)
+                        self.assertGreater(changes(base,tile)[0],round(mark*s))
+
     def test_indicator_does_not_move_text_or_touch_frame(self):
         for s in SCALES:
-            for label,value in [('PVT','0'),('GPT','28M'),('OCX','828K'),('GPT','—')]:
+            for label,value in [('PVT','0'),('PVT','10M'),('OCX','288K'),('GPT','729M'),
+                                ('OCX','888M'),('GPT','—')]:
                 base,center=token_art(s,label,value,'01')
                 for active,unread in ((1,False),(None,True),(1,True)):
                     with self.subTest(scale=s,label=label,value=value,active=active,unread=unread):

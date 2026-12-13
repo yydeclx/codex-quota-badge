@@ -1,6 +1,6 @@
 {
   "name": "codex-quota-badge",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "在 Windows 客户端顶栏查看本机 Token 用量和所选账号的剩余周额度",
   "author": {
     "name": "Local developer"

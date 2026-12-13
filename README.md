@@ -8,7 +8,13 @@ Codex Quota Badge 是一个本地用量工具。Windows 版随 Codex / ChatGPT �
 
 [下载最新版本](https://github.com/yydeclx/codex-quota-badge/releases/latest) · [查看更新记录](https://github.com/yydeclx/codex-quota-badge/releases) · [提交问题](https://github.com/yydeclx/codex-quota-badge/issues)
 
-> 当前正式版为 **[v2.1.0](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.1.0)**，可直接[下载普通安装包](https://github.com/yydeclx/codex-quota-badge/releases/download/v2.1.0/codex-quota-badge-2.1.0.zip)。
+> 当前正式版为 **[v2.1.1](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.1.1)**，可直接[下载普通安装包](https://github.com/yydeclx/codex-quota-badge/releases/download/v2.1.1/codex-quota-badge-2.1.1.zip)。
+
+## v2.1.1 更新
+
+- 周额度按所选账号的请求记录、本机会话和余额变化重新估算，处理延迟扣减和短暂回跳，减少本机用量被误归到「非本机」的情况
+- 重启后可复用同一账号、同一周期内已核实的用量。悬停卡片继续显示「本机」和「非本机」两项整数百分比
+- Windows 顶栏的 Token 数字统一字号和基线，位数变化时标签和状态点保持原位
 
 ## v2.1.0 更新
 
@@ -130,7 +136,7 @@ DOM guard 在登录时使用原 `inline-supervisor.ps1` / `start-inline.ps1` 托
 ## 快速安装
 
 1. 打开[最新 Release](https://github.com/yydeclx/codex-quota-badge/releases/latest)
-2. 下载 `codex-quota-badge-2.1.0.zip`，首次安装请解压到固定目录。已有安装请按[更新步骤](PORTABLE-INSTALL.md#安全更新)操作
+2. 下载 `codex-quota-badge-2.1.1.zip`，首次安装请解压到固定目录。已有安装请按[更新步骤](PORTABLE-INSTALL.md#安全更新)操作
 3. 在 Windows 上使用 PowerShell 7 运行 `./install.ps1`，已安装可用 `./start.ps1` 启动
 4. 打开客户端，顶栏会附着到主窗口顶部
 5. 右键顶栏进入「顶栏管理」，调整模块和位置

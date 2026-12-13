@@ -4,8 +4,10 @@ Creator identity plus a matching quota window is supporting evidence, not a
 per-request billing assertion. Results are intentionally incomplete when bounded.
 """
 from collections import OrderedDict
+from contextlib import closing
 import datetime as dt
 import hashlib
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -22,6 +24,15 @@ WEEK_SECONDS = 10080 * 60
 RESET_JITTER = 120
 _FILE_CACHE = OrderedDict()
 _PATH_CACHE = OrderedDict()
+
+LINK_ROWS = 512
+LINK_FILES = 48
+LINK_TAIL_BYTES = 160 * 1024
+LINK_BUFFER_BYTES = 4096
+# Reserve one buffer per header for read-ahead discarded by the tail seek.
+LINK_TOTAL_BYTES = 6 * 1024 * 1024 - LINK_FILES * LINK_BUFFER_BYTES
+LINK_SAMPLES = 6
+_LINK_CACHE = OrderedDict()
 
 
 def _finite(value):
@@ -40,10 +51,10 @@ def _signature(path):
         return None
 
 
-def _remember(cache, key, value):
+def _remember(cache, key, value, limit=32):
     cache[key] = value
     cache.move_to_end(key)
-    while len(cache) > 32:
+    while len(cache) > limit:
         cache.popitem(last=False)
 
 
@@ -95,7 +106,7 @@ def _timestamp(value):
         return None
 
 
-def _sample(line):
+def _sample(line, *, with_usage=False):
     try:
         row = json.loads(line)
         if not isinstance(row, dict) or row.get('type') != 'event_msg':
@@ -129,9 +140,22 @@ def _sample(line):
             samples.add((at, 100-used, reset))
         # Duplicate identical windows yield one observation; conflicting weekly
         # windows are ambiguous and must not choose an account/window by priority.
-        return next(iter(samples)) if len(samples) == 1 else None
+        if len(samples) != 1:
+            return None
+        sample = next(iter(samples))
+        if not with_usage:
+            return sample
+        info = payload.get('info')
+        usage = info.get('last_token_usage') if isinstance(info, dict) else None
+        tokens = usage.get('total_tokens') if isinstance(usage, dict) else None
+        return (*sample, _finite(tokens) and tokens > 0)
     except (ValueError, TypeError, RecursionError):
         return None
+
+
+def _creator_key(creator):
+    if isinstance(creator, str) and creator:
+        return hashlib.sha256(('opencodex-main-quota-v1\0' + creator).encode()).hexdigest()
 
 
 def _read_file(path, signature, identity_key, budget, deadline):
@@ -154,11 +178,8 @@ def _read_file(path, signature, identity_key, budget, deadline):
             payload = meta.get('payload') if isinstance(meta, dict) else None
             if meta.get('type') != 'session_meta' or not isinstance(payload, dict):
                 return ()
-            creator = payload.get('creator_account_id')
-            if not isinstance(creator, str) or not creator:
-                return ()
-            digest = hashlib.sha256(('opencodex-main-quota-v1\0' + creator).encode()).hexdigest()
-            del meta, payload, creator, first
+            digest = _creator_key(payload.get('creator_account_id'))
+            del meta, payload, first
             if digest != identity_key:
                 return ()
             size = signature[2]
@@ -206,6 +227,18 @@ def _read_file(path, signature, identity_key, budget, deadline):
     return samples
 
 
+def _valid_query(identity_key, reset, since, until, now):
+    return (isinstance(identity_key, str) and len(identity_key) == 64
+            and all(char in '0123456789abcdef' for char in identity_key)
+            and all(_finite(value) for value in (reset, since, until))
+            and reset > 0 and 0 <= since <= until and since <= now)
+
+
+def _observations(samples):
+    return [{'at': at, 'remaining': remaining, 'reset': observed_reset,
+             'source': 'native-response'} for at, remaining, observed_reset in samples]
+
+
 def collect_native_samples(codex_home, identity_key, reset, since, until, *, paths=None):
     """Return anonymous weekly endpoints, sorted and deduplicated.
 
@@ -219,10 +252,7 @@ def collect_native_samples(codex_home, identity_key, reset, since, until, *, pat
     started = time.monotonic()
     deadline = started + TIME_BUDGET
     now = time.time()
-    if (not isinstance(identity_key, str) or len(identity_key) != 64
-            or any(char not in '0123456789abcdef' for char in identity_key)
-            or not all(_finite(value) for value in (reset, since, until))
-            or reset <= 0 or since < 0 or since > until or since > now):
+    if not _valid_query(identity_key, reset, since, until, now):
         return []
     found = set()
     budget = [TOTAL_BYTES]
@@ -252,5 +282,165 @@ def collect_native_samples(codex_home, identity_key, reset, since, until, *, pat
                     found.add((at, remaining, observed_reset))
     except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
-    return [{'at': at, 'remaining': remaining, 'reset': observed_reset,
-             'source': 'native-response'} for at, remaining, observed_reset in sorted(found)]
+    return _observations(sorted(found))
+
+
+def _session_digest(session):
+    if isinstance(session, str) and session.strip():
+        return hashlib.sha256(session.encode()).digest()[:16]
+
+
+def _link_paths(home, identity_key, candidates, deadline, rejected):
+    """Recheck index ownership on every call. Never cache IDs or rollout paths."""
+    database = home / 'state_5.sqlite'
+    if _signature(database) is None or time.monotonic() >= deadline:
+        return {}
+    paths = {}
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True,
+                                 timeout=min(.01, max(0, deadline-time.monotonic())))) as db:
+        db.execute('PRAGMA query_only=ON')
+        if hasattr(db, 'setlimit'):
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
+        # Bound work even if the index on updated_at is missing.
+        steps = iter(range(300))
+        db.set_progress_handler(lambda: int(next(steps, None) is None or
+                                            time.monotonic() >= deadline), 1000)
+        rows = db.execute('SELECT id, rollout_path, creator_account_id, updated_at '
+                          'FROM threads ORDER BY updated_at DESC LIMIT ?', (LINK_ROWS,))
+        for session, raw_path, creator, _ in rows:
+            if time.monotonic() >= deadline:
+                break
+            key = _session_digest(session)
+            if key is None or key not in candidates or key in rejected:
+                continue
+            # Check ownership even for duplicate rows or unavailable paths.
+            if creator not in (None, ''):
+                if not isinstance(creator, str) or not creator.strip():
+                    continue
+                if _creator_key(creator) != identity_key:
+                    rejected.add(key)
+                    continue
+            if isinstance(raw_path, str) and raw_path:
+                path = home / raw_path
+                if len(paths) < LINK_FILES or path in paths:
+                    paths.setdefault(path, set()).add(key)
+    return paths
+
+
+def _link_tail(path, keys, identity_key, budget, deadline):
+    """Return (matched digest, header conflicts, samples) or () if unavailable."""
+    signature = _signature(path)
+    if signature is None or time.monotonic() >= deadline:
+        return ()
+    cache_key = (hashlib.sha256(bytes(path)).digest(), keys, identity_key)
+    cached = _LINK_CACHE.get(cache_key)
+    if cached and cached[0] == signature:
+        return cached[1]
+    with path.open('rb', buffering=LINK_BUFFER_BYTES) as stream:
+        first = stream.readline(min(HEAD_BYTES, budget[0]))
+        budget[0] -= len(first)
+        if not first.endswith(b'\n') or time.monotonic() >= deadline:
+            return ()
+        meta = json.loads(first)
+        payload = meta.get('payload') if isinstance(meta, dict) else None
+        if not isinstance(payload, dict) or meta.get('type') != 'session_meta':
+            return ()
+        session = _session_digest(payload.get('id'))
+        creator = payload.get('creator_account_id')
+        owner = _creator_key(creator) if isinstance(creator, str) and creator.strip() else None
+        # One path can be indexed under multiple IDs. Verify all of them with
+        # the same header read, including on cache hits.
+        conflicts = keys - {session} if session is not None else frozenset()
+        if owner not in (None, identity_key):
+            conflicts = keys
+        if session not in keys or owner != identity_key or len(first) == signature[2]:
+            if _signature(path) != signature or time.monotonic() >= deadline:
+                return ()
+            outcome = (None, conflicts, ())
+            _remember(_LINK_CACHE, cache_key, (signature, outcome), LINK_FILES)
+            return outcome
+        head_end = len(first)
+        del first, meta, payload, creator
+        # One preceding byte distinguishes a line boundary from a JSON suffix.
+        size = signature[2]
+        start = max(head_end, size - LINK_TAIL_BYTES - 1)
+        count = size - start
+        if count <= 0 or count > budget[0] or time.monotonic() >= deadline:
+            return ()
+        stream.seek(start)
+        budget[0] -= count
+        raw = stream.read(count)
+        if len(raw) != count:
+            return ()
+    samples = []
+    # Drop the disjoint prefix and any unterminated final record. Avoid decoding
+    # ordinary conversation rows, including quoted examples of quota events.
+    skip = 1 if start > head_end else 0
+    for line in raw.split(b'\n')[skip:-1]:
+        if time.monotonic() >= deadline:
+            return ()
+        if b'"token_count"' in line and b'"event_msg"' in line:
+            sample = _sample(line, with_usage=True)
+            if sample is not None:
+                samples.append(sample)
+    if _signature(path) != signature or time.monotonic() >= deadline:
+        return ()
+    outcome = (session, conflicts, tuple(samples))
+    if len(samples) <= 128:
+        _remember(_LINK_CACHE, cache_key, (signature, outcome), LINK_FILES)
+    return outcome
+
+
+def collect_native_links(codex_home, identity_key, reset, since, until,
+                         candidates, *, rejected=None) -> dict[bytes, list[dict]]:
+    """Link 16-byte session digests to recent weekly observations as supporting evidence.
+
+    As for collect_native_samples, bounds are inclusive epoch seconds. Inspect
+    the entire bounded tail for conflicts before retaining the newest samples.
+    Only explicit identity or weekly conflicts add digests to rejected.
+    Digests already in that set are excluded from the result.
+    """
+    deadline = time.monotonic() + TIME_BUDGET
+    now = time.time()
+    if not _valid_query(identity_key, reset, since, until, now):
+        return {}
+    if rejected is None:
+        rejected = set()
+    try:
+        # Large sets already support bounded lookups for each index row.
+        wanted = candidates if isinstance(candidates, (set, frozenset, dict)) else {
+            key for key in islice(candidates, 8192) if isinstance(key, bytes) and len(key) == 16}
+        if not wanted or time.monotonic() >= deadline:
+            return {}
+        paths = _link_paths(Path(codex_home).absolute(), identity_key, wanted, deadline, rejected)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return {}
+    budget = [LINK_TOTAL_BYTES]
+    end = min(until, now)
+    found = {}
+    for path, keys in paths.items():
+        if budget[0] <= 0 or time.monotonic() >= deadline:
+            break
+        pending = frozenset(keys - rejected)
+        if not pending:
+            continue
+        try:
+            outcome = _link_tail(path, pending, identity_key, budget, deadline)
+        except (OSError, ValueError, TypeError, RecursionError):
+            continue
+        if not outcome:
+            continue
+        key, conflicts, samples = outcome
+        rejected.update(conflicts)
+        for at, remaining, observed_reset, has_usage in samples:
+            if not since <= at <= end:
+                continue
+            # A different valid week can veto a link even without usage.
+            # Only positive last-turn usage can establish one.
+            if abs(observed_reset-reset) > RESET_JITTER:
+                rejected.add(key)
+                break
+            if has_usage:
+                found.setdefault(key, set()).add((at, remaining, observed_reset))
+    return {key: _observations(sorted(rows)[-LINK_SAMPLES:])
+            for key, rows in found.items() if key not in rejected}

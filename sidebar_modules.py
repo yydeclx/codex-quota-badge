@@ -176,13 +176,20 @@ class AccountQuotaHistory:
         """Forward only samples belonging to the explicitly selected account."""
         if (self._history is None or not isinstance(quota,dict)
                 or quota.get('quotaAccountKey')!=self.account_key):return
-        from quota_attribution import METHOD
+        from quota_accounting import ACCOUNT_METHOD as METHOD, ACCOUNT_METHODS
         incoming=quota.get('_attribution')
         if isinstance(incoming,dict) and incoming.get('attributionMethod')==METHOD:
             current=self._history.view()
             if (incoming.get('lastAt')!=quota.get('updatedAt') or incoming.get('lastRemaining')!=quota.get('remaining')
                     or incoming.get('reset')!=quota.get('resetsAt')):return
             if current and current.get('lastAt',0)>incoming['lastAt']:return
+            # The worker can receive a fresh balance while the evidence files
+            # are locked. Preserve the last verified same-account ledger for
+            # projection until the normal refresh can rebuild it from work.
+            if (incoming.get('evidenceError') and current and quota.get('quotaIdentity')
+                    and current.get('evidenceIdentity')==quota['quotaIdentity']
+                    and abs(current['reset']-incoming['reset'])<=120):
+                return
             if current==incoming:return
             backup=self._history.path.with_suffix('.attribution-v1-backup.json')
             if current and current.get('attributionMethod')!=METHOD and not backup.exists():
@@ -193,7 +200,7 @@ class AccountQuotaHistory:
             self._history.data['cycles']=cycles[-8:]
             atomic_json(self._history.path,self._history.data)
             return
-        if self._history.view() and self._history.view().get('attributionMethod')==METHOD:
+        if self._history.view() and self._history.view().get('attributionMethod') in ACCOUNT_METHODS:
             # Existing UI heartbeats must not re-estimate an evidence ledger
             # using unscoped provider counters or write unchanged data.
             return

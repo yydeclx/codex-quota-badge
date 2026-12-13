@@ -42,6 +42,71 @@ class EvidenceTests(unittest.TestCase):
     def total(self, result):
         return sum(row['weight'] for row in result['requests'])
 
+    def native_row(self, name='one', at=BASE, **change):
+        return entry(name, at, **{
+            'admissionKind':'loopback', 'usageStatus':'reported',
+            'conversationId':'a'*32, 'inboundProtocol':'responses',
+            'protocolTrace':{'mode':'native'}, 'routeDecision':{
+                'routeKind':'native','selected':{'provider':'openai'}},
+            'attempts':[{'provider':'openai'}], **change})
+
+    def test_native_match_is_bounded_by_time_and_does_not_taint_reused_cache(self):
+        self.write(self.native_row(), self.native_row('two', BASE+30))
+        def lookup(candidates):
+            self.assertEqual(candidates, {bytes.fromhex('a'*32):BASE+30})
+            return {bytes.fromhex('a'*32):BASE}
+        info = evidence.collect_requests(self.home, BASE, BASE+60, ACCOUNTS, native_lookup=lookup)
+        self.assertEqual([(r['account'], r['weight']) for r in info['requests']], [('__main__',38),(None,38)])
+        self.assertTrue(info['requests'][0]['nativeBound'])
+        self.assertNotIn('a'*32, repr(info))
+        self.assertNotIn('conversation', repr(info))
+        self.assertIsNone(self.collect()['requests'][0]['account'])
+        pool = evidence.collect_requests(self.home, BASE, BASE+60, {'p'}, native_lookup=self.fail)
+        self.assertIsNone(pool['requests'][0]['account'])
+
+    def test_native_confirmation_never_overrides_foreign_or_conflicting_evidence(self):
+        invalid = [{'admissionKind':'remote'}, {'status':500}, {'usageStatus':'unreported'},
+                   {'inboundProtocol':'other'}, {'protocolTrace':None}, {'conversationId':'raw-id'},
+                   {'routeDecision':{'routeKind':'native','selected':{'provider':'openai-pabc123'}}},
+                   {'attempts':[{'provider':'openai','actualAccountId':'foreign'}]},
+                   {'attempts':[{'provider':[]}]}, {'attempts':[{'provider':'skg'}]},
+                   {'actualAccountId':''}, {'accountLogLabel':'unknown'}, {'billingAccountId':'another'}]
+        self.write(*(self.native_row(str(i),BASE+i,**change) for i,change in enumerate(invalid)),
+                   self.native_row('foreign',BASE+20,actualAccountId='secondary-cache-id'),
+                   self.native_row('duplicate',BASE+21),
+                   self.native_row('duplicate',BASE+22,conversationId='b'*32))
+        info = evidence.collect_requests(self.home, BASE, BASE+60, ACCOUNTS, native_lookup=self.fail)
+        self.assertEqual([r['account'] for r in info['requests'] if r['account']], ['secondary-cache-id'])
+        self.assertFalse(any(r.get('nativeBound') for r in info['requests']))
+
+    def test_only_explicit_weekly_backfill_can_widen_a_cold_read(self):
+        self.write(*(entry('r'+str(i), BASE+60*i) for i in range(100)))
+        budget = 512+self.path.stat().st_size//3
+        with patch.object(evidence,'_TAIL_BYTES',budget):
+            normal = self.collect(since=BASE+60*45,until=BASE+60*99)
+            self.assertFalse(normal['complete'])
+            # A previous read for another window left only the recent tail.
+            backfill = evidence.collect_requests(self.home, BASE+60*45, BASE+60*99,
+                                                 ACCOUNTS, history_since=BASE+60*45)
+            self.assertTrue(backfill['complete'])
+            self.assertEqual(self.total(backfill), 55*38)
+            self.assertTrue(backfill['scanComplete'])
+            with patch.object(evidence,'_scan', side_effect=AssertionError('unexpected rescan')):
+                again = evidence.collect_requests(self.home, BASE+60*45, BASE+60*99,
+                                                  ACCOUNTS, history_since=BASE+60*45)
+            self.assertEqual(again, backfill)
+
+    def test_request_coverage_separates_missing_tokens_from_unreadable_records(self):
+        self.write(entry('start',BASE),entry('unreported',BASE+10,usage=None),entry('end',BASE+20))
+        result=self.collect(until=BASE+30)
+        self.assertEqual(result['requestCoverageRanges'],[[BASE,BASE+30]])
+        self.assertFalse(any(lo<=BASE+10<=hi for lo,hi in result['coverageRanges']))
+        with self.path.open('ab') as stream:
+            stream.write(b'{broken\n')
+        self.write(entry('after',BASE+25),append=True)
+        result=self.collect(until=BASE+30)
+        self.assertFalse(any(lo<=BASE+22<=hi for lo,hi in result['requestCoverageRanges']))
+
     def test_weight_bucket_and_actual_extrema(self):
         self.write(entry('a', BASE), entry('b', BASE + 20), entry('c', BASE + 301))
         result = self.collect()
@@ -437,6 +502,14 @@ class EvidenceTests(unittest.TestCase):
         earlier = self.collect(BASE)
         self.assertFalse(earlier['complete'])
         self.assertEqual(earlier['error'], 'coverage-gap')
+
+    def test_cold_weekly_read_resumes_only_once_then_waits_for_next_refresh(self):
+        self.write(*(entry(str(i), BASE+i) for i in range(5)))
+        with patch.object(evidence, '_MAX_LINES', 2), patch.object(evidence, '_scan', wraps=evidence._scan) as scan:
+            first = evidence.collect_requests(self.home, BASE, BASE+9, ACCOUNTS, history_since=BASE)
+            self.assertEqual((scan.call_count, self.total(first), first['error']), (2,152,'resource-limit'))
+            second = evidence.collect_requests(self.home, BASE, BASE+9, ACCOUNTS, history_since=BASE)
+            self.assertEqual((scan.call_count, self.total(second), second['complete']), (3,190,True))
 
     def test_line_budget_resumes_without_repeating_prefix(self):
         self.write(*(entry(str(i), BASE + i) for i in range(5)))

@@ -10,9 +10,9 @@ Consumption time is timestamp + durationMs/1000 (timestamp when absent).
 Unknown accounts remain None. Consumers MUST check ``complete``: an empty
 partial result is not evidence of zero local usage.
 
-Only usage.jsonl is opened. Cache state is process-local (two homes), independent
-of the requested window/account whitelist. No credentials, bodies or raw request
-IDs are retained. A restart performs one bounded tail scan, never a full replay.
+Only usage.jsonl is opened here. Cache state is process-local (two homes),
+independent of the requested window/account whitelist. No credentials, bodies
+or raw IDs are retained. A restart performs a bounded scan, never a full replay.
 Call from the existing polling context; this module starts no background work.
 """
 
@@ -132,6 +132,7 @@ class _Request:
     main: bool
     logical: bytes | None = None
     labels: tuple = ()
+    conversation: bytes | None = None
 
 
 @dataclass
@@ -152,6 +153,7 @@ class _Cache:
     transient: str | None = None
     anchors: tuple = ()
     anchor_start: int = 0
+    backfilled_since: float | None = None
     records: dict = field(default_factory=dict)
 
 
@@ -186,7 +188,34 @@ def _merge(previous, request):
     return _Request(max(request.at, previous.at), max(request.weight, previous.weight),
                     tuple(sorted(set(request.accounts) | set(previous.accounts))),
                     request.main or previous.main, previous.logical or request.logical,
-                    tuple(sorted(set(request.labels) | set(previous.labels))))
+                    tuple(sorted(set(request.labels) | set(previous.labels))),
+                    request.conversation if previous.conversation == request.conversation else None)
+
+
+def _native_conversation(row):
+    """Only a completed local native turn can be cross-checked with Codex."""
+    route = row.get('routeDecision')
+    trace = row.get('protocolTrace')
+    if (row.get('admissionKind') != 'loopback' or row.get('status') != 200
+            or any(row.get(k) is not None for k in _ACCOUNT_FIELDS)
+            or row.get('usageStatus') != 'reported' or row.get('inboundProtocol') != 'responses'
+            or not isinstance(route, dict) or route.get('routeKind') != 'native'
+            or not isinstance(trace, dict) or trace.get('mode') != 'native'):
+        return None
+    selected = route.get('selected')
+    attempts = row.get('attempts', [])
+    if not isinstance(attempts, list):
+        return None
+    for part in (selected, *attempts):
+        if (not isinstance(part, dict) or not isinstance(part.get('provider'), str)
+                or part['provider'] not in _BASE_PROVIDERS
+                or any(part.get(k) is not None for k in (*_ACCOUNT_FIELDS, 'accountLogLabel'))):
+            return None
+    # OpenCodex logs the first 128 bits of SHA-256(thread ID).
+    value = row.get('conversationId')
+    if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value):
+        return bytes.fromhex(value)
+    return None
 
 
 def _gap(cache, lower, upper, category):
@@ -266,8 +295,10 @@ def _ingest(cache, raw):
             # Retain only the documented anonymous label, never arbitrary text.
             labels.add(label if isinstance(label, str) and
                        (label == 'main' or _POOL_LABEL.fullmatch(label)) else '?')
+        conversation = (_native_conversation(row) if not accounts and not labels
+                        and row['provider'] in _BASE_PROVIDERS else None)
         request = _Request(at, weight, accounts, row.get('provider') in _MAIN_PROVIDERS,
-                           logical, tuple(sorted(labels)))
+                           logical, tuple(sorted(labels)), conversation)
         previous = cache.records.get(key)
         if previous is not None:
             # Repeated snapshots/attempt rows describe ONE request, not new spend.
@@ -315,7 +346,36 @@ def _prune(cache):
     cache.records = {k: r for k, r in cache.records.items() if r.at >= cache.floor}
 
 
-def _scan(path, cache, signature, deadline):
+def _cold_start(stream, size, since, block):
+    """Probe a few boundaries when a weekly ledger needs older evidence.
+
+    Ordinary and warm scans use the original tail. Only a cold weekly backfill
+    may cover up to three blocks, still under the same worker time budget.
+    """
+    start = max(0, size-block)
+    if since is None:
+        return start
+    def before(offset):
+        stream.seek(offset)
+        stream.readline(_LINE_BYTES)
+        try:
+            stamp = _timestamp(json.loads(stream.readline(_LINE_BYTES)).get('timestamp'))
+        except (ValueError, AttributeError, RecursionError, TypeError):
+            stamp = None
+        return stamp is not None and stamp <= since
+    if not start or before(start):
+        return start
+    lo, hi = max(0, size-3*block), start
+    for _ in range(5):
+        mid = (lo+hi)//2
+        if before(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _scan(path, cache, signature, deadline, history_since=None):
     with path.open('rb') as stream:
         actual = _signature(os.fstat(stream.fileno()))
         if actual != signature:
@@ -330,7 +390,9 @@ def _scan(path, cache, signature, deadline):
         # are inside the retained tail, never a separate read of an old prefix.
         byte_budget = max(1, _TAIL_BYTES - 512)
         if reset:
-            cache = _Cache(offset=max(0, size - byte_budget))
+            cache = _Cache(offset=_cold_start(stream, size, history_since, byte_budget),
+                           backfilled_since=history_since)
+            byte_budget = max(byte_budget, size-cache.offset)
             cache.anchor_start = cache.offset
             if cache.offset > 0:
                 stream.seek(cache.offset - 1)
@@ -342,8 +404,9 @@ def _scan(path, cache, signature, deadline):
         stream.seek(cache.offset)
         read_bytes = 0
         lines = 0
+        line_limit = _MAX_LINES * (3 if history_since is not None and byte_budget > _TAIL_BYTES else 1)
         while cache.offset < size:
-            if time.monotonic() >= deadline or lines >= _MAX_LINES or read_bytes >= byte_budget:
+            if time.monotonic() >= deadline or lines >= line_limit or read_bytes >= byte_budget:
                 cache.pending = True
                 cache.transient = 'resource-limit'
                 break
@@ -430,7 +493,8 @@ def _account(request, allowed, labels):
     return None
 
 
-def collect_requests(home, since, until, account_ids, *, account_labels=None):
+def collect_requests(home, since, until, account_ids, *, account_labels=None,
+                     native_lookup=None, history_since=None):
     """Return safe usage metadata; ``home`` is the .opencodex directory itself.
 
     ``start`` is the earliest retained continuous coverage timestamp, advanced
@@ -441,6 +505,8 @@ def collect_requests(home, since, until, account_ids, *, account_labels=None):
     Bare official provider names and unmapped pool labels have account=None.
     Unresolved account hints are marked so they cannot become unscoped native
     evidence. Optional account_labels comes from account_label_map(config rows).
+    A native_lookup callback receives candidate digest -> last completion and
+    returns verified digest -> inclusive cutoff, never a blanket account flag.
     Partial reads can resume on subsequent calls; window/whitelist changes use
     the retained data without destructive filtering. No fixed percentage is used.
     """
@@ -461,8 +527,24 @@ def collect_requests(home, since, until, account_ids, *, account_labels=None):
         key = os.path.normcase(os.path.abspath(path.parent))
         signature = _signature(path.stat())
         cache = _CACHES.get(key, _Cache())
+        # A pool member may have a different weekly boundary, or no archive
+        # yet. A preceding warm read for another account must not hide its
+        # older work. Try only once per earlier boundary, never on every poll.
+        if (history_since is not None and cache.eof and cache.anchor_start
+                and cache.first is not None and cache.floor < history_since < cache.first
+                and (cache.backfilled_since is None or history_since < cache.backfilled_since)):
+            cache = _Cache()
         if signature != cache.signature or cache.pending:
-            cache = _scan(path, cache, signature, deadline)
+            cold = not cache.signature and history_since is not None
+            cache = _scan(path, cache, signature, deadline, history_since)
+            # A cold weekly backfill can have more than one normal tail to
+            # parse. Resume at most once, from the saved offset, never re-read
+            # a rotated file or spin on a partial last line.
+            if (cold and cache.offset > cache.anchor_start
+                    and cache.transient in ('resource-limit', 'file-changed')):
+                latest = _signature(path.stat())
+                if latest[:2] == cache.signature[:2] and latest[2] >= cache.signature[2]:
+                    cache = _scan(path, cache, latest, time.monotonic()+_SECONDS, history_since)
         _CACHES[key] = cache
         _CACHES.move_to_end(key)
         while len(_CACHES) > 2:
@@ -471,6 +553,10 @@ def collect_requests(home, since, until, account_ids, *, account_labels=None):
         result['error'] = 'unavailable'
         return result
     coverage = max(cache.first, cache.floor) if cache.first is not None else None
+    # Unlike 'start', this boundary is not shifted by missing token reports.
+    result['logStart'] = coverage
+    result['boundedTail'] = cache.anchor_start > 0
+    result['scanComplete'] = cache.eof
     gaps = [*cache.gaps.values(), *cache.missing.values()]
     damage = None
     if coverage is not None:
@@ -489,16 +575,22 @@ def collect_requests(home, since, until, account_ids, *, account_labels=None):
         damage = gaps[0][2]
     # Keep historical complete spans, not only the suffix after the last gap.
     # A later missing-usage row must not erase earlier calibration evidence.
-    ranges=[]
-    if cache.eof and cache.first is not None:
-        cursor=max(cache.first,cache.floor,start)
-        safe_end=min(end,math.nextafter(cache.unlocated[0],-math.inf)) if cache.unlocated else end
-        for lower,upper,_ in sorted(gaps):
-            if upper<cursor or lower>safe_end:continue
-            if lower>cursor:ranges.append([cursor,math.nextafter(lower,-math.inf)])
-            cursor=max(cursor,math.nextafter(upper,math.inf))
-        if cursor<=safe_end:ranges.append([cursor,safe_end])
-    result['coverageRanges']=ranges
+    def covered_ranges(excluded):
+        ranges=[]
+        if cache.eof and cache.first is not None:
+            cursor=max(cache.first,cache.floor,start)
+            safe_end=min(end,math.nextafter(cache.unlocated[0],-math.inf)) if cache.unlocated else end
+            for lower,upper,_ in sorted(excluded):
+                if upper<cursor or lower>safe_end:continue
+                if lower>cursor:ranges.append([cursor,math.nextafter(lower,-math.inf)])
+                cursor=max(cursor,math.nextafter(upper,math.inf))
+            if cursor<=safe_end:ranges.append([cursor,safe_end])
+        return ranges
+    result['coverageRanges']=covered_ranges(gaps)
+    # A parsed request with unreported tokens prevents token-rate calibration,
+    # but does not erase neighbouring measured, account-bound requests. Keep
+    # malformed records, truncated reads and unknown time gaps excluded here.
+    result['requestCoverageRanges']=covered_ranges(cache.gaps.values())
     result['start'] = coverage
     result['coverageComplete'] = bool(cache.eof and not damage and coverage is not None and coverage <= end)
     result['complete'] = bool(result['coverageComplete'] and coverage <= start)
@@ -513,13 +605,26 @@ def collect_requests(home, since, until, account_ids, *, account_labels=None):
         identity = request.logical or key
         previous = logical_requests.get(identity)
         logical_requests[identity] = _merge(previous, request) if previous is not None else request
+    links = {}
+    if native_lookup is not None and '__main__' in allowed:
+        candidates = {}
+        for r in logical_requests.values():
+            if (r.conversation and start <= r.at <= end and r.weight > 0
+                    and not (r.accounts or r.main or r.labels)):
+                candidates[r.conversation] = max(r.at, candidates.get(r.conversation, 0))
+        if candidates:
+            links = native_lookup(candidates)
     grouped = {}
     for request in logical_requests.values():
         if not start <= request.at <= end or request.weight <= 0:
             continue
         account = _account(request, allowed, labels)
         hinted = bool(account is None and (request.accounts or request.main or request.labels))
-        key = (int(request.at // _BUCKET), account, hinted)
+        linked = (not account and not hinted and request.conversation is not None
+                  and request.at <= links.get(request.conversation, -1))
+        if linked:
+            account = '__main__'
+        key = (int(request.at // _BUCKET), account, hinted, linked)
         row = grouped.get(key)
         if row is None:
             grouped[key] = {'at': request.at, 'weight': request.weight, 'account': account,
@@ -527,12 +632,15 @@ def collect_requests(home, since, until, account_ids, *, account_labels=None):
                             '_events': {request.at: request.weight}}
             if hinted:
                 grouped[key]['accountHint'] = True
+            if linked:
+                grouped[key]['nativeBound'] = True
         else:
             weight = row['weight'] + request.weight
             if not math.isfinite(weight):
                 result['complete'] = False
                 result['coverageComplete'] = False
                 result['coverageRanges'] = []
+                result['requestCoverageRanges'] = []
                 error = 'invalid-record'
                 continue
             row.update(at=min(row['at'], request.at), start=min(row['start'], request.at),

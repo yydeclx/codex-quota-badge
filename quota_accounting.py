@@ -5,6 +5,8 @@ import math
 
 SOURCES=(('localUsed','localDays'),('otherUsed','otherDays'))
 LEGACY_SOURCES=(*SOURCES,('unknownUsed','unknownDays'))
+ACCOUNT_METHOD = 'account-session-work-v3'
+ACCOUNT_METHODS = ('account-request-calibration-v2', ACCOUNT_METHOD)
 
 def number(value,default=0):
     try:return float(value) if type(value) in (int,float) and math.isfinite(value) and value>=0 else default
@@ -98,7 +100,7 @@ def _allocate(total,weights):
 def estimate_share(cycle,gap=0,local_evidence=False,covered=False):
     """A neutral prior, updated by observed usage; no token-to-quota conversion."""
     local=number(cycle.get('localUsed'));other=number(cycle.get('otherUsed'))
-    if cycle.get('attributionMethod')=='account-request-calibration-v2':
+    if cycle.get('attributionMethod') in ACCOUNT_METHODS:
         return local/(local+other) if local+other else 0
     prior=(local+1)/(local+other+2)
     if local_evidence:
@@ -196,7 +198,7 @@ def reconcile_cycle(value):
                         'samples':cycle.get('days',{}).get(day,{}).get('samples',0)} for day in sorted(keys)}
     for key in ('unknownUsed','unknownDays','unallocated'):cycle.pop(key,None)
     cycle['attributionMethod']=(value.get('attributionMethod') if isinstance(value,dict)
-                              and value.get('attributionMethod')=='account-request-calibration-v2'
+                              and value.get('attributionMethod') in ACCOUNT_METHODS
                               else 'two-source-interval-estimate-v1')
     return cycle
 
