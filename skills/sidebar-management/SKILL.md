@@ -1,12 +1,21 @@
 ---
 name: sidebar-management
-description: 管理用户的 Codex Windows 顶栏伴随插件，查看今日 Token 和周额度，开关、排序、刷新或扩展展示项。用户提到顶栏、原侧栏额度插件、Token 框、隐藏展示项或调整展示顺序时使用。
+description: 管理 Codex Windows 顶栏或 macOS 菜单栏及浮条，查看今日 Token 和周额度，调整位置和展示项。
 ---
 
-# 本地顶栏插件管理
+# 本地额度插件管理
 
-运行目录：用户解压本安装包的目录（包含 manage.py）
-这里只管理用户的独立 Windows 伴随程序。原侧栏模块从左到右排列在标题栏上。
+先确认操作系统和实际安装目录
+
+## macOS
+
+参考安装目录的 `MACOS.md`。使用 `sh start-mac.sh --check` 查看环境和数据源是否存在，在插件退出后运行 `sh start-mac.sh --smoke-test` 检查原生窗口。需要真实核验时用 `sh start-mac.sh --probe`。通过 `sh start-mac.sh` 启动，菜单栏可调位置或退出。位置保存在 `mac-settings.json`，不会同步给 Windows
+
+Mac 浮条跟随前台窗口，实际周额度来自选定的 OpenCodex 账号或 Codex CLI 登录。没有数据时报告缺失，不能从 ChatGPT 窗口或其他账号猜测。不要修改客户端包、切换登录或复制凭据
+
+## Windows
+
+在包含 `manage.py` 的安装目录执行以下管理操作
 
 - 查看配置：在运行目录执行 `python -X utf8 manage.py list`
 - 查看状态：`python -X utf8 manage.py status`，并读取 `sidebar-status.json`

@@ -1,6 +1,6 @@
-# Codex 顶栏指标 Windows 可移植包
+# Codex 额度与用量安装指南
 
-当前版本为 2.1.1
+当前版本为 2.2.0。Mac 请直接查看 [Apple Silicon / Intel 安装与调整指南](MACOS.md)。下方 PowerShell 命令用于 Windows
 
 安装包不包含个人配置、历史或 OpenCodex 程序。新安装默认使用横向细框、进度圆环和「自动跟随」。升级保留原设置和窗口兼容模式。
 
@@ -64,9 +64,9 @@ python .\window_mode.py --set owned-popup
 
 ## macOS（Intel 与 Apple Silicon）
 
-macOS 使用同一份数据层和动态供应商逻辑。Intel Mac 与 Apple Silicon Mac 只需安装各自架构的 Python 3.10+，然后在插件目录执行 chmod +x install-mac.sh start-mac.sh update-mac.sh、./install-mac.sh 和 ./start-mac.sh。
+推荐下载 `codex-quota-badge-2.2.0-macos.zip`。在固定目录解压后运行 `sh install-mac.sh`，再依次运行 `sh start-mac.sh --check`、`sh start-mac.sh --smoke-test` 和 `sh start-mac.sh`
 
-macOS 版本会从 OpenCodex 的 usage --surface all --json 结果读取实际供应商；侧栏会按当前供应商数量动态生成模块，不会写死 OCX、SKG 或 GPT。macOS 侧栏使用共享的额度/用量逻辑和 GitHub Release 检查；Windows 专用的原生子窗口、注册表自启动和 PowerShell 管理流程只在 Windows 使用。
+菜单栏可选浮条位置和额度来源。Mac 使用独立的手动更新入口，退出插件后在新版目录执行 `sh update-mac.sh "/原安装目录"`，再从原安装目录启动。Git 工作目录、配置保留及真机核验见 [MACOS.md](MACOS.md)
 
 ## 数据和权限边界
 

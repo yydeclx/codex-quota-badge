@@ -1,18 +1,18 @@
 {
   "name": "codex-quota-badge",
-  "version": "2.1.1",
-  "description": "在 Windows 客户端顶栏查看本机 Token 用量和所选账号的剩余周额度",
+  "version": "2.2.0",
+  "description": "在 Windows 顶栏或 macOS 菜单栏与跟窗浮条查看本机 Token 和剩余周额度",
   "author": {
     "name": "Local developer"
   },
   "skills": "./skills/",
   "interface": {
-    "displayName": "Codex 顶栏与内嵌底栏",
-    "shortDescription": "管理顶栏、输入框底栏、Token 和周额度",
-    "longDescription": "顶栏跟随客户端窗口，按 OpenCodex 选中的账号显示周额度。可选的输入框内嵌底栏显示会话速度、上下文和缓存",
+    "displayName": "Codex 额度与用量",
+    "shortDescription": "管理 Windows 顶栏、底栏和 Mac 额度浮条",
+    "longDescription": "Windows 支持顶栏和可选的输入框内嵌底栏。Mac 使用菜单栏和可调位置的伴随浮条。两端均可按选定账号查看周额度",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [],
-    "defaultPrompt": "查看并管理我的顶栏展示项"
+    "defaultPrompt": "查看并管理我的额度显示和位置"
   }
 }

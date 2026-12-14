@@ -40,6 +40,12 @@
     "update_client.py",
     "update_prompt.py",
     "mac_sidebar.py",
+    "mac_setup.py",
+    "mac_model.py",
+    "mac_app.py",
+    "mac_codex.py",
+    "requirements-mac.txt",
+    "MACOS.md",
     "start-mac.sh",
     "install-mac.sh",
     "update-mac.sh",
@@ -71,6 +77,7 @@
   ],
   "preservedFiles": [
     "sidebar-config.json",
+    "mac-settings.json",
     "window-mode.json",
     "update-config.json",
     "gateway-patch-config.json",
@@ -84,7 +91,7 @@
     "sidebar-status.json",
     "update-status.json"
   ],
-  "version": "2.1.1",
+  "version": "2.2.0",
   "directories": [
     ".codex-plugin",
     "skills"

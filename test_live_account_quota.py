@@ -36,4 +36,68 @@ class LiveQuotaTests(unittest.TestCase):
         with patch('quota_badge.http.client.HTTPConnection',return_value=self.connection()):
             with self.assertRaises(ValueError):q._live_account_quota(self.root,'__main__')
 
+    def test_same_gateway_after_sign_in_never_relabels_old_live_quota(self):
+        import os
+        import hashlib
+        path=self.root/'codex-quota-cache.json'
+        def login(name):
+            path.write_text(json.dumps({'mainPolicyQuota':{'identityKey':name}}))
+        login('owner-a')
+        self.rows[0]['quota']['weeklyPercent']=28
+        first=self.connection()
+        self.rows[0]['quota']['weeklyPercent']=91
+        second=self.connection()
+        with patch.dict(os.environ,OPENCODEX_HOME=str(self.root)), \
+                patch('quota_badge.http.client.HTTPConnection',side_effect=[first,second]) as call:
+            self.assertEqual(q.fetch_quota()['remaining'],72)
+            login('owner-b-changed')
+            b=q.fetch_quota()
+            self.assertEqual(b['remaining'],9)
+            self.assertEqual(b['quotaIdentity'],hashlib.sha256(b'owner-b-changed').hexdigest())
+            self.assertNotIn('_owner',b)
+            self.assertEqual(call.call_count,2)
+
+    def test_identity_changes_during_http_read_reject_the_entire_old_row(self):
+        path=self.root/'codex-quota-cache.json'
+        path.write_text('{"mainPolicyQuota":{"identityKey":"original"}}')
+        conn=self.connection()
+        body=conn.getresponse.return_value.read.return_value
+        def replace_login(limit):
+            path.write_text('{"mainPolicyQuota":{"identityKey":"different"}}')
+            return body
+        conn.getresponse.return_value.read.side_effect=replace_login
+        with patch('quota_badge.http.client.HTTPConnection',return_value=conn):
+            with self.assertRaises(ValueError):q._live_account_quota(self.root,'__main__')
+        self.rows[0]['quota']['weeklyPercent']=91
+        with patch('quota_badge.http.client.HTTPConnection',return_value=self.connection()) as call:
+            self.assertEqual(q._live_account_quota(self.root,'__main__')['weeklyPercent'],91)
+            call.assert_called_once()
+
+    def test_first_network_failure_still_schedules_disk_cache_retry(self):
+        import os
+        cache={'quotas':{'__main__':self.rows[0]['quota']}}
+        (self.root/'codex-quota-cache.json').write_text(json.dumps(cache))
+        with patch.dict(os.environ,OPENCODEX_HOME=str(self.root)), \
+                patch('quota_badge.http.client.HTTPConnection',return_value=self.connection(503)), \
+                patch('quota_badge.time.monotonic',return_value=20):
+            state={}
+            self.assertEqual(q.fetch_quota(refresh_status=state)['remaining'],52)
+            self.assertEqual(state,{'due':35,'failed':True})
+
+    def test_cached_read_reports_real_deadline_and_failure(self):
+        import os
+        with patch.dict(os.environ,OPENCODEX_HOME=str(self.root)), \
+                patch('quota_badge.http.client.HTTPConnection',side_effect=[self.connection(),self.connection(503)]) as call, \
+                patch('quota_badge.time.monotonic',return_value=0) as clock:
+            state={}
+            q.fetch_quota(refresh_status=state)
+            self.assertEqual(state,{'due':300,'failed':False})
+            clock.return_value=299
+            q.fetch_quota(refresh_status=state)
+            self.assertEqual(state,{'due':300,'failed':False})
+            clock.return_value=300
+            q.fetch_quota(refresh_status=state)
+            self.assertEqual(state,{'due':315,'failed':True})
+            self.assertEqual(call.call_count,2)
+
 if __name__=='__main__':unittest.main()

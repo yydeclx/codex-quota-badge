@@ -39,6 +39,19 @@ class QuotaRecoveryTests(unittest.TestCase):
         self.assertEqual(badge.next_refresh,400);self.assertEqual(badge.data['remaining'],43)
         badge.update_visual.assert_called_once()
 
+    def test_cached_manual_refresh_keeps_live_deadline_and_short_retry(self):
+        badge=self.badge()
+        for clock,deadline,failed in ((299,300,False),(300,315,True),(315,615,False)):
+            with patch('native_badge.time.monotonic',return_value=clock), \
+                    patch('native_badge.time.time',return_value=clock+5000):
+                data=dict(badge.data,_refresh={'due':deadline,'failed':failed})
+                badge.accept_quota(data)
+                self.assertEqual(badge.next_refresh,deadline+5000)
+                self.assertEqual(bool(badge.last_quota_error),failed)
+                self.assertEqual(badge.data['updatedAt'],90)
+                self.assertNotIn('_refresh',badge.data)
+                self.assertTrue(badge.valid())
+
     def test_first_read_failure_stays_unknown_and_never_saves_error_text(self):
         badge=self.badge(False)
         with patch('native_badge.time.time',return_value=100):badge.quota_refresh_failed('private CLI output / token')

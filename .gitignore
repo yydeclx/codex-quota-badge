@@ -17,3 +17,9 @@ gateway-telemetry/build/
 gateway-telemetry/*.exe
 gateway-telemetry/deployment.json
 gateway-telemetry/smoke-result.json
+.mac-env/
+.mac-sidebar.lock
+.mac-prefs-*
+.mac-update-*
+mac-settings.json
+.DS_Store

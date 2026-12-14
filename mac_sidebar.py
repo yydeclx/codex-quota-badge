@@ -1,46 +1,149 @@
-"""Cross-platform macOS sidebar companion using Tk and shared OpenCodex data."""
-import json, subprocess, threading, time, tkinter as tk
-from pathlib import Path
-from sidebar_data import ROOT, CONFIG, load_config, fetch_usage, compact_tokens, sync_provider_items
+"""CLI for the macOS companion. Importing this module needs neither Cocoa nor Tk."""
+from __future__ import annotations
 
-BG='#f3f2f0'; INK='#4c4b49'; MUTED='#888783'; BORDER='#aaa9a6'
-class MacSidebar:
-    def __init__(self):
-        self.config=load_config();self.usage=None;self.error=None;self.busy=False
-        self.root=tk.Tk();self.root.overrideredirect(True);self.root.attributes('-topmost',True);self.root.configure(bg=BG)
-        self.frame=tk.Frame(self.root,bg=BG);self.frame.pack(padx=6,pady=6);self.labels=[]
-        self.root.bind('<Command-q>',lambda e:self.close());self.root.bind('<Button-3>',lambda e:self.close())
-        self.refresh();self.root.after(1000,self.tick)
-    def refresh(self):
-        if self.busy:return
-        self.busy=True
-        def worker():
-            try:self.result=fetch_usage();self.error=None
-            except Exception as exc:self.result=None;self.error=type(exc).__name__
-            self.root.after(0,self.apply)
-        threading.Thread(target=worker,daemon=True).start()
-    def apply(self):
-        self.busy=False
-        if self.result:
-            self.usage=self.result
-            try:self.config=sync_provider_items(self.config,self.usage);self.config['items']=[i for i in self.config['items'] if i.get('type')!='weekly_quota'];CONFIG.write_text(json.dumps(self.config,ensure_ascii=False,indent=2),encoding='utf-8')
-            except Exception:pass
-        self.draw()
-    def draw(self):
-        for child in self.frame.winfo_children():child.destroy()
-        rows=[]
-        for item in self.config.get('items',[]):
-            if item.get('type')!='opencodex_today' or not item.get('enabled',True):continue
-            row=(self.usage or {}).get('providers',{}).get(item.get('provider'));value=compact_tokens(row.get('totalTokens') if row else None)
-            rows.append((item.get('label',item.get('provider')),value))
-        for label,value in rows:
-            box=tk.Frame(self.frame,bg=BG,highlightbackground=BORDER,highlightthickness=1);box.pack(fill='x',pady=2)
-            tk.Label(box,text=label,font=('Arial',9),fg=MUTED,bg=BG).pack(pady=(3,0));tk.Label(box,text=value,font=('Arial',15,'bold'),fg=INK,bg=BG).pack(padx=10,pady=(0,3))
-        if not rows:
-            tk.Label(self.frame,text='OpenCodex 用量暂不可用',font=('Arial',10),fg=MUTED,bg=BG).pack(padx=10,pady=10)
-        self.root.update_idletasks();self.root.geometry(f'+{max(0,self.root.winfo_screenwidth()-self.root.winfo_reqwidth()-20)}+100')
-    def tick(self):
-        if not self.busy:self.refresh()
-        self.root.after(60000,self.tick)
-    def close(self):self.root.destroy()
-if __name__=='__main__':MacSidebar().root.mainloop()
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mac_model import Preferences, selection
+from mac_setup import MAC_TESTS, check_platform, exclusive
+from sidebar_data import CONFIG, ROOT, find_usage_executable, validate_config
+from version import PLUGIN_VERSION
+
+
+def configuration(path=CONFIG):
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    if isinstance(config, dict) and config.get("version") == 1 and config.get("items") == []:
+        # Older Mac refresh removed the last quota item. Never rewrite the user's copy.
+        config["items"] = [{"id": "weekly_quota", "type": "weekly_quota", "label": "周额度"}]
+    return validate_config(config)
+
+
+def _available(find):
+    try:
+        find()
+    except OSError:
+        return False
+    return True
+
+
+def diagnose(prefs):
+    """Offline. No account queries, raw paths or environment contents in output."""
+    from importlib.metadata import version
+    import AppKit
+    import Foundation
+    import Quartz
+    import objc
+    from mac_codex import find_codex
+    from mac_app import Companion
+
+    if not all((AppKit.NSPanel, Foundation.NSTimer, Quartz.CGWindowListCopyWindowInfo,
+                objc.IBAction, Companion)):
+        raise RuntimeError("缺少 macOS 原生组件")
+    print(json.dumps({
+        "version": PLUGIN_VERSION, "machine": platform.machine(),
+        "python": platform.python_version(), "pyobjc": version("pyobjc-core"),
+        "position": prefs.position, "source": selection(prefs.account)[0],
+        "codexAvailable": _available(find_codex),
+        "openCodexAvailable": _available(find_usage_executable),
+    }, ensure_ascii=False))
+
+
+def probe(prefs):
+    """Explicit live diagnostic. Print only availability, not balances or IDs."""
+    from mac_model import read_quota
+    from sidebar_data import fetch_usage
+    source = selection(prefs.account)
+    report = {"source": source[0]}
+    try:
+        result = read_quota(source[0])
+        if source != selection(prefs.account):
+            raise ValueError("账号已变化")
+        report.update(weekly=True, fiveHour=bool(result.get("fiveHour")),
+                      resolved=result["quotaAccount"])
+    except Exception as error:
+        report.update(weekly=False, quotaError=type(error).__name__)
+    try:
+        result = fetch_usage()
+        report.update(usage=True, partial=result["partial"])
+    except Exception as error:
+        report.update(usage=False, usageError=type(error).__name__)
+    print(json.dumps(report))
+    if not report["weekly"]:
+        raise SystemExit(1)
+
+
+def background(demo):
+    """Return success only after the child actually enters the AppKit event loop."""
+    import select
+    reader, writer = os.pipe()
+    try:
+        args = [sys.executable, "-I", "-B", str(ROOT/"mac_sidebar.py"), "--foreground",
+                "--ready-fd", str(writer)]
+        if demo:
+            args.append("--demo")
+        try:
+            child = subprocess.Popen(args, cwd=ROOT, start_new_session=True, pass_fds=(writer,),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        finally:
+            os.close(writer)
+        if select.select([reader], [], [], 20)[0] and os.read(reader, 1) == b"1":
+            print("额度显示已启动。请在菜单栏调整浮条位置或退出")
+            return
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        raise RuntimeError("未能启动。若插件已运行，请勿重复启动。可用 sh start-mac.sh --foreground 查看原因")
+    finally:
+        os.close(reader)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="macOS 额度显示")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="仅检查环境，不请求额度")
+    modes.add_argument("--smoke-test", action="store_true", help="用示例数据检查 AppKit 后退出")
+    modes.add_argument("--self-test", action="store_true", help="运行 Mac 专用包或源码中的离线测试")
+    modes.add_argument("--probe", action="store_true", help="实际读取所选来源，只报告可用性")
+    modes.add_argument("--foreground", action="store_true", help="在前台运行，便于诊断")
+    parser.add_argument("--demo", action="store_true", help="只显示示例数据，不读账号或写配置")
+    parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    check_platform()
+    config = configuration()
+    prefs = Preferences.load(config)
+    if args.demo and (args.check or args.probe or args.self_test):
+        parser.error("--demo 仅用于示例界面")
+    if args.check:
+        diagnose(prefs)
+    elif args.self_test:
+        import unittest
+        if not all((ROOT/name).is_file() for name in MAC_TESTS):
+            raise RuntimeError("离线测试须使用 Mac 专用下载包或源码")
+        suite = unittest.defaultTestLoader.loadTestsFromNames([Path(n).stem for n in MAC_TESTS])
+        if not unittest.TextTestRunner().run(suite).wasSuccessful():
+            raise SystemExit(1)
+    elif args.probe:
+        with exclusive(ROOT):
+            probe(prefs)
+    elif args.foreground or args.smoke_test:
+        from mac_app import launch
+        with exclusive(ROOT):
+            launch(config, prefs, demo=args.demo, smoke=args.smoke_test, ready_fd=args.ready_fd)
+    else:
+        background(args.demo)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Mac 额度显示未启动，请检查安装环境和配置。{exc}")

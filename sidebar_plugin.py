@@ -10,7 +10,7 @@ import threading
 import time
 from native_badge import Badge, write_runtime_json
 from sidebar_styles import BAR_HEIGHT, item_width
-from sidebar_data import CONFIG, load_config, save_config, fetch_usage, item_usage, compact_tokens, sync_provider_items, composer_enabled
+from sidebar_data import CONFIG, load_config, save_config, fetch_usage, item_usage, compact_tokens, sync_provider_items, composer_enabled, known_total
 from tooltip_card import LayeredSurface, render_usage_card, upload
 from composer_usage import ANCHOR_READY, ANCHOR_WAKE_TIMER, FADE_TIME, POPUP_TRAVEL, animations_enabled, ease
 
@@ -247,7 +247,9 @@ class SidebarPlugin(Badge):
             if not isinstance(stamp, (int, float)) or not 0 <= time.time() - stamp <= 900:
                 return None
         row=snapshot.get('providers',{}).get(item['provider'])
-        if isinstance(row,dict):return row
+        if isinstance(row,dict):
+            # A request with no metering is different from an idle provider.
+            return row if known_total(row) else None
         if snapshot.get('partial'):
             return None
         # A complete snapshot with no provider row means zero at sample time.
@@ -704,7 +706,7 @@ class SidebarPlugin(Badge):
         row=self.row_usage(item)
         month=item_usage(self.month_usage,item['provider'],max_age=900) if not self.month_error else None
         week=item_usage(self.week_usage,item['provider'],max_age=900) if not self.week_error else None
-        notes=[]
+        notes=self.usage_notes(item)
         activity_status=None
         running,completed=self.indicators(item['provider'])
         telemetry=self.telemetry.view(item['provider'])
@@ -801,6 +803,21 @@ class SidebarPlugin(Badge):
         y=badge.bottom+gap
         return x,y
 
+    def usage_notes(self,item):
+        snapshot=getattr(self,'usage',None) or {}
+        if snapshot.get('date') != dt.date.today().isoformat():
+            return []
+        notes=[]
+        row=snapshot.get('providers',{}).get(item['provider']) or {}
+        if row.get('requests') and not known_total(row):
+            notes.append('今日有请求，暂未上报 Token')
+        elif snapshot.get('partial') or (row.get('reportedRequests') is not None
+                                         and row['reportedRequests']<(row.get('requests') or 0)):
+            notes.append('今日仅显示已上报的部分用量')
+        if getattr(self,'usage_error',None) and self.row_usage(item) is not None:
+            notes.append('刷新失败，暂用上次读数')
+        return notes
+
     def position_tooltip(self):
         tip=W.RECT();self.win.u.GetWindowRect(self.tooltip,C.byref(tip))
         x,y=self.tooltip_anchor((tip.right-tip.left,tip.bottom-tip.top))
@@ -841,6 +858,12 @@ class SidebarPlugin(Badge):
                 return False
         elif mode and (data.get('quotaAccount')!=mode or not key):
             return False
+        if 'quotaIdentity' in data:
+            if mode=='main':
+                self.check_pool_selection(force=True)
+            if data['quotaIdentity']!=getattr(self,'pool_identity',None):
+                self.next_refresh=0
+                return False
         if hasattr(self.quota_history,'select'):
             self.quota_history.select(key)
         if '_attribution' in data:
@@ -872,7 +895,7 @@ class SidebarPlugin(Badge):
 
     def check_pool_selection(self,force=False):
         mode=self.config.get('quotaAccount')
-        if mode not in ('auto','secondary'):
+        if mode not in ('auto','main','secondary'):
             return
         now=time.monotonic()
         if not force and now < getattr(self,'next_pool_check',0):
@@ -880,19 +903,11 @@ class SidebarPlugin(Badge):
         # Reuse the existing heartbeat. Only parse a changed file.
         self.next_pool_check=now+.8
         from pathlib import Path
-        from quota_badge import selected_pool_account
+        from quota_badge import quota_selection
         root=Path(os.environ.get('OPENCODEX_HOME') or Path.home()/'.opencodex')
-        try:
-            stat=(root/'config.json').stat()
-            stamp=(stat.st_mtime_ns,stat.st_size,stat.st_ino,mode)
-            if stamp==getattr(self,'pool_selection_stamp',None):
-                return
-            member=selected_pool_account(root,allow_login=mode=='auto')['id']
-        except (OSError,ValueError):
-            stamp=member=None
-        self.pool_selection_stamp=stamp
-        if member != getattr(self,'pool_member',None):
-            self.pool_member=member
+        member,identity=quota_selection(root,mode)
+        if (member,identity)!=(getattr(self,'pool_member',None),getattr(self,'pool_identity',None)):
+            self.pool_member,self.pool_identity=member,identity
             self.clear_quota_selection()
             return True
         return False
@@ -908,7 +923,7 @@ class SidebarPlugin(Badge):
         account_changed=candidate.get('quotaAccount','main')!=self.config.get('quotaAccount','main')
         self.config=candidate;self.config_stamp=stamp;self.config_error=None
         if account_changed:
-            self.pool_selection_stamp=None;self.pool_member=None;self.next_pool_check=0
+            self.pool_identity=None;self.pool_member=None;self.next_pool_check=0
             self.clear_quota_selection()
         self.hover_tile=None;self.bar_page=0
         self.activity.set_enabled(self.config.get('realtimeMetricsEnabled',True))
@@ -1127,7 +1142,7 @@ class SidebarPlugin(Badge):
             # On the existing slow tick, wake only for a changed selection.
             if (not self.test_host and getattr(self,'hwnd',None) and self.target
                     and self.win.u.IsWindowVisible(self.hwnd) and not self.win.u.IsIconic(self.target)
-                    and self.config.get('quotaAccount') in ('auto','secondary')):
+                    and self.config.get('quotaAccount') in ('auto','main','secondary')):
                 if self.check_pool_selection():
                     self.update_visual()
                     self.write_status()
@@ -1386,11 +1401,14 @@ class SidebarPlugin(Badge):
         return super().window_proc(hwnd,msg,wp,lp)
 
     def publish_details(self):
+        quota_read='正常' if self.valid() else '不可用'
+        if self.valid() and getattr(self,'last_quota_error',None):
+            quota_read='刷新失败，暂用上次读数'
         chains={}
         for item in self.config['items']:
             if item['type']!='opencodex_today':continue
             provider=item['provider'];chains[provider]={**self.telemetry.view(provider),**self.activity.details(provider),'state':('running' if self.indicators(provider)[0] else 'unknown' if self.modules.view().get('taskError') else 'idle'),'active':self.activity.count(provider),'statusSource':'codex_sessions','health':self.chain_health(provider)}
-        return write_runtime_json(CONFIG.with_name('details-snapshot.json'),{'version':3,'updatedAt':time.time(),'chains':chains,'modules':self.modules.view(),'quota':self.data if self.valid() else None,'quotaHistory':self.quota_history.view(),'resetSignals':self.reset_signals.view(),'diagnostics':{'pluginVersion':PLUGIN_VERSION,'quotaRead':'正常' if self.valid() else '不可用','usageRead':'正常' if not self.usage_error and self.usage else '不可用','activitySource':getattr(self.activity,'source',None) or 'codex_sessions','lastBoundarySample':self.quota_history.view().get('lastBoundaryAt') if self.quota_history.view() else None}})
+        return write_runtime_json(CONFIG.with_name('details-snapshot.json'),{'version':3,'updatedAt':time.time(),'chains':chains,'modules':self.modules.view(),'quota':self.data if self.valid() else None,'quotaHistory':self.quota_history.view(),'resetSignals':self.reset_signals.view(),'diagnostics':{'pluginVersion':PLUGIN_VERSION,'quotaRead':quota_read,'usageRead':'正常' if not self.usage_error and self.usage else '不可用','activitySource':getattr(self.activity,'source',None) or 'codex_sessions','lastBoundarySample':self.quota_history.view().get('lastBoundaryAt') if self.quota_history.view() else None}})
 
     def open_details(self):
         if not self.items:return

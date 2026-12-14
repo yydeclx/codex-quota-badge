@@ -78,6 +78,24 @@ class PowerTests(unittest.TestCase):
         p.usage_error='TimeoutExpired'
         self.assertIsNone(p.row_usage({'provider':'OCX'}))
 
+    def test_unknown_does_not_look_idle_and_partial_is_explained(self):
+        p=self.make()
+        p.usage_error=None
+        item={'provider':'OCX'}
+        row={'totalTokens':0,'requests':2,'reportedRequests':0}
+        p.usage={'date':dt.date.today().isoformat(),'updatedAt':dt.datetime.now().timestamp(),
+                 'providers':{'OCX':row}}
+        self.assertIsNone(p.row_usage(item))
+        self.assertEqual(p.usage_notes(item),['今日有请求，暂未上报 Token'])
+        row.update(totalTokens=87,reportedRequests=1)
+        self.assertEqual(p.row_usage(item)['totalTokens'],87)
+        self.assertEqual(p.usage_notes(item),['今日仅显示已上报的部分用量'])
+        row.update(reportedRequests=2)
+        p.usage_error='TimeoutExpired'
+        self.assertEqual(p.usage_notes(item),['刷新失败，暂用上次读数'])
+        p.usage.update(date='2000-01-01')
+        self.assertEqual(p.usage_notes(item),[])
+
     def test_failed_refresh_keeps_same_day_sample_through_restart(self):
         import queue
         p=self.make()

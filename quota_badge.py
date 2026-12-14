@@ -1,7 +1,7 @@
 """Read-only Codex weekly quota badge; no client resource or credential edits."""
 import ctypes as C
-from ctypes import wintypes as W
 import datetime as dt
+from functools import lru_cache
 import hashlib
 import http.client
 import json
@@ -14,8 +14,11 @@ import shutil
 import sys
 import threading
 import time
-import tkinter as tk
 from sidebar_supervisor import owned_process, ProcessCleanupError, PROCESS_STOP_SECONDS
+
+if sys.platform == 'win32':
+    from ctypes import wintypes as W
+    import tkinter as tk
 
 HERE = Path(__file__).resolve().parent
 STATUS = HERE / 'status.json'
@@ -30,7 +33,63 @@ _LIVE_LOCK=threading.Lock()
 _LIVE_STATE={}
 
 
-def _live_account_quota(root, selected_id):
+def _identities(cache):
+    """Hash only owner markers. A role or a gateway PID can survive a sign-in change."""
+    def digest(value):
+        if isinstance(value,str) and 0 < len(value) <= 1024:
+            return hashlib.sha256(value.encode()).hexdigest()
+        return None
+    policy=cache.get('mainPolicyQuota')
+    history=cache.get('history')
+    rows=history.get('accounts') if isinstance(history,dict) else None
+    owners={}
+    if isinstance(policy,dict):
+        owners['__main__']=digest(policy.get('identityKey'))
+    if isinstance(rows,dict):
+        for ident,row in rows.items():
+            if ident!='__main__' and isinstance(row,dict):
+                owners[ident]=digest(row.get('identity'))
+    return owners
+
+
+def _file_stamp(path):
+    stat=path.stat()
+    return stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _cached_identities(path,stamp):
+    return _identities(_quota_cache_json(path))
+
+
+def _current_identities(root):
+    path=root/'codex-quota-cache.json'
+    try:
+        return _cached_identities(path,_file_stamp(path))
+    except (ValueError,OSError):
+        return {}
+
+
+@lru_cache(maxsize=4)
+def _member_id(root,mode,stamp):
+    return selected_pool_account(root,allow_login=mode=='auto')['id']
+
+
+def quota_selection(root,mode):
+    """Return actual selection, not a file timestamp. Cache no raw config or secrets."""
+    if mode=='main':
+        ident='__main__'
+    elif mode in ('auto','secondary'):
+        try:
+            ident=_member_id(root,mode,_file_stamp(root/'config.json'))
+        except (OSError,ValueError):
+            return None,None
+    else:
+        raise ValueError('Invalid quota account mode')
+    return ident,_current_identities(root).get(ident)
+
+
+def _live_account_quota(root, selected_id, *, refresh_status=None):
     """Bounded loopback read; shared 5-minute refresh and exponential backoff.
 
     Never selects an active/pool aggregate and never advances observation time.
@@ -44,6 +103,13 @@ def _live_account_quota(root, selected_id):
         key=(str(root),pid,port);now=time.monotonic()
         if _LIVE_STATE.get('key')!=key:
             _LIVE_STATE.clear();_LIVE_STATE.update(key=key,due=0,rows={},failures=0)
+        owners=_current_identities(root)
+        previous=_LIVE_STATE['rows'].get(selected_id)
+        if previous and previous.get('_owner')!=owners.get(selected_id):
+            # Invalidate only a changed owner. Switching between unchanged
+            # members still shares the same five-minute request.
+            _LIVE_STATE['rows'].pop(selected_id)
+            _LIVE_STATE['due']=0
         if now>=_LIVE_STATE['due']:
             conn=None
             try:
@@ -62,20 +128,30 @@ def _live_account_quota(root, selected_id):
                 current=_quota_cache_json(root/'runtime-port.json')
                 if (current.get('pid'),current.get('port'))!=(pid,port):raise ValueError('Quota runtime changed')
                 safe={}
+                current_owners=_current_identities(root)
                 for row in rows:
                     if not isinstance(row,dict) or not isinstance(row.get('id'),str):continue
                     ident=row['id']
+                    if owners.get(ident)!=current_owners.get(ident):continue
                     if ident in safe:raise ValueError('Duplicate account quota')
                     if (ident=='__main__') != (row.get('isMain') is True):continue
                     quota=row.get('quota')
                     if not isinstance(quota,dict):continue
                     safe[ident]={k:quota[k] for k in ('updatedAt','weeklyPercent','weeklyResetAt','fiveHourPercent','fiveHourResetAt','shortPercent','shortObservedAt','shortResetAt','shortWindowSeconds') if k in quota}
-                _LIVE_STATE.update(rows=safe,failures=0,due=time.monotonic()+300)
+                    safe[ident]['_owner']=owners.get(ident)
+                # A response spanning a sign-in change is not a successful
+                # refresh for the new user. Let their first read run now.
+                changed=owners.get(selected_id)!=current_owners.get(selected_id)
+                _LIVE_STATE.update(rows=safe,failures=0,due=time.monotonic()+(0 if changed else REFRESH_SECONDS))
             except (OSError,ValueError,TypeError,http.client.HTTPException):
                 failures=_LIVE_STATE['failures']+1
                 _LIVE_STATE.update(failures=failures,due=time.monotonic()+min(300,15*2**min(failures-1,5)))
             finally:
                 if conn is not None:conn.close()
+        # Deliver the transport outcome even when no live row is available
+        # and the caller can only show a bounded on-disk observation.
+        if refresh_status is not None:
+            refresh_status.update(due=_LIVE_STATE['due'], failed=bool(_LIVE_STATE['failures']))
         row=_LIVE_STATE['rows'].get(selected_id)
         if not isinstance(row,dict):raise ValueError('Selected live account unavailable')
         at=_quota_stamp(row.get('updatedAt'));clock=time.time()
@@ -292,7 +368,7 @@ def selected_pool_account(root, *, allow_login=False):
     return matches[0]
 
 
-def fetch_quota(account='main'):
+def fetch_quota(account='main', *, refresh_status=None):
     """Return the resolved role and its history key, never an 'auto' ledger."""
     if not isinstance(account, str) or account not in ('auto', 'main', 'secondary'):
         raise ValueError('Invalid quota account mode')
@@ -309,7 +385,7 @@ def fetch_quota(account='main'):
             plan = candidate_plan
 
     live=None
-    try:live=_live_account_quota(root,selected_id)
+    try:live=_live_account_quota(root,selected_id,refresh_status=refresh_status)
     except (OSError,ValueError,TypeError):pass
     try:cache = _quota_cache_json(root / 'codex-quota-cache.json')
     except ValueError:
@@ -317,6 +393,9 @@ def fetch_quota(account='main'):
         cache={}
     quotas = cache.get('quotas')
     cached = quotas.get(selected_id) if isinstance(quotas, dict) else None
+    identity_fingerprint=_identities(cache).get(selected_id)
+    if live is not None and live.get('_owner',identity_fingerprint)!=identity_fingerprint:
+        live=None
     now = time.time()
     # The local gateway continues to observe responses inside our five-minute
     # HTTP throttle. Prefer a newer complete observation of exactly this ID.
@@ -357,13 +436,8 @@ def fetch_quota(account='main'):
         if short_updated is not None and 0 <= now - short_updated <= QUOTA_CACHE_MAX_AGE:
             five_hour = _account_quota_window(selected, 'shortPercent', 'shortResetAt', now)
     if source=='native identity-matched quota response':five_hour=None
-    identity = 'role-only' if account == 'main' else selected_id
-    fingerprint = hashlib.sha256(
-        ('quota-account-v1\0' + account + '\0' + identity).encode('utf-8')).hexdigest()
-    source_identity=((cache.get('mainPolicyQuota') or {}).get('identityKey') if account=='main'
-                     else (((cache.get('history') or {}).get('accounts') or {}).get(selected_id) or {}).get('identity'))
-    identity_fingerprint=(hashlib.sha256(source_identity.encode()).hexdigest()
-                          if isinstance(source_identity,str) and 0<len(source_identity)<=1024 else None)
+    from quota_attribution import account_key
+    fingerprint = account_key(account, selected_id)
     return {**weekly, 'fiveHour': five_hour, 'planType': plan, 'updatedAt': updated,
             'quotaSource': source, 'quotaScope': 'selected-account',
             'quotaAccount': account, 'quotaAccountKey': fingerprint,'quotaIdentity':identity_fingerprint}

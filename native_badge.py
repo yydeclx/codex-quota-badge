@@ -372,7 +372,9 @@ class Badge:
         except (OSError,ValueError,TypeError):return None,False
 
     def read_quota(self, account):
-        return fetch_quota(account)
+        refresh={}
+        data=fetch_quota(account,refresh_status=refresh)
+        return dict(data,_refresh=refresh) if refresh else data
 
     def refresh(self):
         if self.busy:
@@ -409,9 +411,20 @@ class Badge:
         self.next_refresh=self.last_quota_failure_at+delay
 
     def accept_quota(self, data):
-        self.data=data;self.error=False;self.refresh_failures=0
-        self.last_quota_error=None;self.last_quota_failure_at=None
-        self.next_refresh=time.time()+REFRESH_SECONDS
+        refresh=data.get('_refresh') or {}
+        self.data={k:v for k,v in data.items() if k!='_refresh'}
+        self.error=False
+        now=time.time()
+        delay=REFRESH_SECONDS
+        if refresh.get('due') is not None:
+            delay=max(0,min(delay,refresh['due']-time.monotonic()))
+        self.next_refresh=now+delay
+        # The balance is still a verified sample. A failed live read is a
+        # diagnostic, not a new observation or a reason to hide fresh cache.
+        failed=bool(refresh.get('failed'))
+        self.refresh_failures=int(failed)
+        self.last_quota_error='QuotaLiveUnavailable' if failed else None
+        self.last_quota_failure_at=now if failed else None
 
     def update_visual(self):
         state = (self.valid(), self.data.get('remaining') if self.data else None, self.bg, self.scale)

@@ -2,13 +2,35 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/yydeclx/codex-quota-badge?display_name=tag&sort=semver)](https://github.com/yydeclx/codex-quota-badge/releases/latest) [![Release Downloads](https://img.shields.io/github/downloads/yydeclx/codex-quota-badge/total)](https://github.com/yydeclx/codex-quota-badge/releases)
 
-> 在 Windows 客户端顶栏查看本机 Token 用量、所选账号的剩余周额度和会话状态。
+> 在 ChatGPT 或 Codex 旁查看周剩余额度、重置时间和本机 Token 用量
 
-Codex Quota Badge 是一个本地用量工具。Windows 版随 Codex / ChatGPT 桌面窗口显示，支持多个服务来源和原生子代理。Mac 保留独立的简化入口。
+Windows 沿用横向顶栏和可选的输入框内嵌底栏。Mac 使用系统菜单栏和跟随前台窗口的浮条，位置单独保存。两端都不需要改写客户端应用文件
 
-[下载最新版本](https://github.com/yydeclx/codex-quota-badge/releases/latest) · [查看更新记录](https://github.com/yydeclx/codex-quota-badge/releases) · [提交问题](https://github.com/yydeclx/codex-quota-badge/issues)
+[下载双端预发布版](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.2.0) · [稳定版](https://github.com/yydeclx/codex-quota-badge/releases/latest) · [查看更新记录](https://github.com/yydeclx/codex-quota-badge/releases) · [提交问题](https://github.com/yydeclx/codex-quota-badge/issues)
 
-> 当前正式版为 **[v2.1.1](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.1.1)**，可直接[下载普通安装包](https://github.com/yydeclx/codex-quota-badge/releases/download/v2.1.1/codex-quota-badge-2.1.1.zip)。
+## v2.2.0 双端预发布版
+
+此版本供手动下载和 Mac 真机适配，暂不推送到 Windows 自动更新渠道。已有自定义程序文件的电脑请先保留自己的修改
+
+| 电脑 | 安装包 | 安装与调整 |
+| --- | --- | --- |
+| Mac · Apple Silicon / Intel | [Mac 专用包，含源码和离线测试](https://github.com/yydeclx/codex-quota-badge/releases/download/v2.2.0/codex-quota-badge-2.2.0-macos.zip) | [Mac 安装、自检和 AI 接手指南](MACOS.md) |
+| Windows | [通用安装包](https://github.com/yydeclx/codex-quota-badge/releases/download/v2.2.0/codex-quota-badge-2.2.0.zip) | [安装与安全更新](PORTABLE-INSTALL.md) |
+
+### Mac 快速开始
+
+准备原生 CPython 3.10–3.15，在解压目录依次运行
+
+```sh
+sh install-mac.sh
+sh start-mac.sh --check
+sh start-mac.sh --smoke-test
+sh start-mac.sh
+```
+
+点击菜单栏的周额度调整浮条位置、精简显示或切换来源。未配置 OpenCodex 时可读取已登录的 Codex CLI 周额度。ChatGPT.app 是浮条跟随的窗口，登录状态和额度可读性取决于本机数据源。今日 Token 需要 OpenCodex
+
+两端现在会区分无用量、未上报和部分上报，供应商名称相似或数量过多时保留已有模块顺序和设置。检测到 OpenCodex 账号身份变化时会丢弃旧的额度缓存。Mac 刷新不会再移除周额度项。Mac 原生界面需在目标电脑完成[真机验收](MACOS.md#4-真机验收)
 
 ## v2.1.1 更新
 
@@ -95,7 +117,7 @@ Codex Quota Badge 是一个本地用量工具。Windows 版随 Codex / ChatGPT �
 
 侧栏包不包含 OpenCodex 安装程序或网关替换文件。新装默认自动探测本机实时指标接口，原有安装保留设置与历史。[安装与更新说明](PORTABLE-INSTALL.md)
 
-## 你可以看到什么
+## Windows 功能
 
 | 模块 | 内容 |
 | --- | --- |
@@ -133,10 +155,10 @@ DOM guard 在登录时使用原 `inline-supervisor.ps1` / `start-inline.ps1` 托
 
 重置监测显示公开数据的新鲜度；账号额度变化会进一步用于确认是否真的完成重置。截图中的数值是示例数据，不代表账号账单。
 
-## 快速安装
+## Windows 快速安装
 
-1. 打开[最新 Release](https://github.com/yydeclx/codex-quota-badge/releases/latest)
-2. 下载 `codex-quota-badge-2.1.1.zip`，首次安装请解压到固定目录。已有安装请按[更新步骤](PORTABLE-INSTALL.md#安全更新)操作
+1. 打开 [v2.2.0 预发布页](https://github.com/yydeclx/codex-quota-badge/releases/tag/v2.2.0)
+2. 下载 `codex-quota-badge-2.2.0.zip`，首次安装请解压到固定目录。已有安装请按[更新步骤](PORTABLE-INSTALL.md#安全更新)操作
 3. 在 Windows 上使用 PowerShell 7 运行 `./install.ps1`，已安装可用 `./start.ps1` 启动
 4. 打开客户端，顶栏会附着到主窗口顶部
 5. 右键顶栏进入「顶栏管理」，调整模块和位置
@@ -183,7 +205,7 @@ Windows 脚本使用 PowerShell 7。首次安装、跨电脑配置和更新保�
 - 状态中心只读取脱敏快照，诊断复制使用字段白名单
 - 安装、更新和切换实时指标显示不会修改或重启 OpenCodex，也不会发送模型请求。只有本机网关提供兼容的实时接口时，才会显示生成中的速度
 
-## 自动更新
+## Windows 自动更新
 
 从 v1.3.8 开始，安装包包含 GitHub Release 更新器。它会定期检查最新 Release，下载完整 ZIP，校验 SHA256，再替换程序文件。更新时保留每台电脑自己的配置、额度历史、连接历史和账号状态；更新失败会保留旧版本。
 

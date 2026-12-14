@@ -102,6 +102,22 @@ class AccountRuntimeTests(unittest.TestCase):
             self.assertEqual(b.next_refresh,0);self.assertFalse(b.error)
             b.quota_history.select.assert_not_called();b.log_error.assert_not_called()
 
+    def test_fixed_login_identity_change_clears_balance_and_rejects_old_worker(self):
+        from quota_badge import quota_selection
+        b=self.badge()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,OPENCODEX_HOME=directory):
+            path=Path(directory)/'codex-quota-cache.json'
+            path.write_text('{"mainPolicyQuota":{"identityKey":"owner-a"}}')
+            key=quota_selection(path.parent,'main')[1]
+            data={'quotaAccount':'main','quotaAccountKey':'key','quotaIdentity':key,
+                  'remaining':72,'updatedAt':1800000000,'resetsAt':2000000000}
+            self.assertTrue(b.accept_quota(data))
+            path.write_text('{"mainPolicyQuota":{"identityKey":"owner-b-changed"}}')
+            self.assertTrue(b.check_pool_selection(force=True))
+            self.assertIsNone(b.data)
+            self.assertFalse(b.accept_quota(data))
+            self.assertIsNone(b.data)
+
     def test_late_boundary_result_cannot_enter_new_account_history(self):
         b=self.badge();b.boundary_results.put(({'remaining':50},{},True,False,None,1))
         b.window_proc(1,0x8009,0,0)

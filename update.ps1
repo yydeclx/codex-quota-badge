@@ -47,6 +47,8 @@ $programFiles = @(
     'gateway_delta.py', 'gateway_patch.py',
     'gateway-patches/ocx-2.100.10-reported-only.ocxpatch',
     'update_client.py', 'update_prompt.py', 'mac_sidebar.py',
+    'mac_setup.py', 'mac_model.py', 'mac_app.py', 'mac_codex.py',
+    'requirements-mac.txt', 'MACOS.md',
     'start-mac.sh', 'install-mac.sh', 'update-mac.sh',
     'ui_presence.py', 'ui_render.py', 'manager_icons.py', 'manager_widgets.py',
     'manage.py', 'start.ps1', 'manage.ps1', 'start-polling-backup.ps1',

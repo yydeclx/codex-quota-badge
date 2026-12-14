@@ -1,9 +1,11 @@
 """Read-only OpenCodex adapter and configurable sidebar item registry."""
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import re
 import copy
 
@@ -12,6 +14,7 @@ CONFIG = ROOT / 'sidebar-config.json'
 COMPOSER_STYLES = (('classic','中文经典'),('english','英文简洁'),('compact','紧凑中文'),('pill','轻底胶囊'))
 COMPOSER_WEIGHTS = (('normal','常规'),('bold','加重'))
 GAP_MIN,GAP_MAX=-10,30
+MAX_ITEMS=16
 
 
 def composer_enabled(config):
@@ -54,7 +57,7 @@ def validate_config(config):
             raise ValueError('Daily token items require a provider')
         if not isinstance(item.get('enabled',True),bool):
             raise ValueError('enabled must be a boolean')
-    if not 1 <= len(config['items']) <= 16:
+    if not 1 <= len(config['items']) <= MAX_ITEMS:
         raise ValueError('Keep 1-16 registered items (all may be hidden)')
     config.setdefault('services',[]);config.setdefault('shortcuts',[])
     from urllib.parse import urlparse
@@ -104,7 +107,7 @@ def validate_config(config):
 
 def save_config(config):
     validate_config(config)
-    import tempfile,os,time
+    import tempfile,time
     temporary=None
     try:
         with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=CONFIG.parent,prefix=CONFIG.name+'.',suffix='.tmp',delete=False) as stream:
@@ -123,36 +126,80 @@ def save_config(config):
         if temporary is not None:temporary.unlink(missing_ok=True)
 
 
+def _usage_count(value):
+    if value is None:return None
+    if type(value) is float and value.is_integer():value=int(value)
+    if type(value) is not int or value<0:raise ValueError('Invalid usage count')
+    return value
+
+
+def _reported_requests(row):
+    reported=row.get('reportedRequests')
+    return row.get('measuredRequests') if reported is None else reported
+
+
+def known_total(row) -> bool:
+    """A legacy positive total needs no count. Zero needs evidence of idle or metered use."""
+    if not isinstance(row,dict):return False
+    try:
+        total=_usage_count(row.get('totalTokens'))
+        requests=_usage_count(row.get('requests'))
+        reported=_usage_count(_reported_requests(row))
+    except ValueError:
+        return False
+    if total==0:return requests==0 or bool(reported)
+    return total is not None and reported!=0
+
+
 def parse_usage(report,period="today"):
-    if period not in ('today','7d','30d') or report.get('range') != period or not isinstance(report.get('providers'),list):
+    if (not isinstance(report,dict) or period not in ('today','7d','30d')
+            or report.get('range') != period or not isinstance(report.get('providers'),list)):
         raise ValueError('Unexpected OpenCodex usage response')
-    generated = float(report['generatedAt'])/1000
-    today = dt.datetime.fromtimestamp(generated).date().isoformat()
+    try:
+        generated = float(report.get('generatedAt'))/1000
+        today = dt.datetime.fromtimestamp(generated).date().isoformat()
+    except (TypeError,ValueError,OverflowError,OSError) as exc:
+        raise ValueError('Invalid usage timestamp') from exc
     partial = any(report.get(k,False) for k in ('historyTruncated','entriesTruncated'))
     providers={}
     for p in report['providers']:
-        total = p.get('totalTokens')
-        if not isinstance(total,(int,float)) or total < 0:
-            raise ValueError('Invalid token total')
-        providers[p['provider']] = {
-            'totalTokens':int(total),'requests':int(p.get('requests',0)),
-            'reportedRequests':int(p.get('reportedRequests',p.get('measuredRequests',0))),
-            'inputTokens':int(p.get('inputTokens',0)), 'outputTokens':int(p.get('outputTokens',0)),
-            'cachedInputTokens':int(p.get('cachedInputTokens',0)),
-        }
+        name=p.get('provider') if isinstance(p,dict) else None
+        if not isinstance(name,str) or not name.strip():raise ValueError('Invalid provider name')
+        name=name.strip()
+        if name in providers:raise ValueError('Duplicate provider in usage report')
+        row={key:_usage_count(p.get(key)) for key in
+             ('totalTokens','requests','inputTokens','outputTokens','cachedInputTokens')}
+        if row['totalTokens'] is None:raise ValueError('Invalid token total')
+        row['reportedRequests']=_usage_count(_reported_requests(p))
+        if not known_total(row):row['totalTokens']=None
+        providers[name]=row
     return {'range':period,'date':today,'updatedAt':generated,'providers':providers,'partial':partial,
             'source':f'OpenCodex usage --range {period} --surface all',
             'scope':'本机 OpenCodex 记录；按 provider 汇总，非账号全设备或公司账单'}
 
 
+def find_usage_executable() -> str:
+    names=('ocx','opencodex')
+    for name in names:
+        executable=shutil.which(name)
+        if executable:return executable
+    if sys.platform=='darwin':
+        home=os.environ.get('OPENCODEX_HOME')
+        folders=[Path(home).expanduser()/'bin'] if home else []
+        folders.extend((Path.home()/'.opencodex/bin',Path('/opt/homebrew/bin'),Path('/usr/local/bin')))
+        candidates=(folder/name for folder in folders for name in names)
+    elif sys.platform=='win32':
+        candidates=(Path(r'C:\Program Files\OpenCodex\ocx.exe'),)
+    else:
+        candidates=(Path.home()/'.opencodex/bin/ocx',Path('/usr/local/bin/ocx'),Path('/opt/homebrew/bin/ocx'))
+    for path in candidates:
+        if path.is_file() and os.access(path,os.X_OK):return str(path)
+    raise FileNotFoundError('未找到 OpenCodex 用量命令 ocx 或 opencodex，请确认 OpenCodex 已安装并加入 PATH')
+
+
 def fetch_usage(period="today"):
     if period not in ("today","7d","30d"):raise ValueError("Unsupported usage period")
-    candidates=[shutil.which('ocx'),shutil.which('opencodex'),
-                r'C:\Program Files\OpenCodex\ocx.exe',
-                str(Path.home()/'.opencodex/bin/ocx'),
-                '/usr/local/bin/ocx','/opt/homebrew/bin/ocx']
-    executable=next((item for item in candidates if item and Path(item).exists()),None)
-    if not executable:raise FileNotFoundError('未找到 OpenCodex 用量命令 ocx，请确认 OpenCodex 已安装并加入 PATH')
+    executable=find_usage_executable()
     proc=subprocess.run([executable,'usage','--range',period,'--surface','all','--json'],
         capture_output=True,text=True,encoding='utf-8',timeout=25,
         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),check=True)
@@ -162,9 +209,11 @@ def fetch_usage(period="today"):
     # idle provider remains visible as zero instead of disappearing.
     try:
         listed=subprocess.run([executable,'provider','list','--json'],capture_output=True,text=True,encoding='utf-8',timeout=15,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),check=True)
-        document=json.loads(listed.stdout);configured=document.get('configured',[])
-        names=[row.get('name') for row in configured if isinstance(row,dict) and isinstance(row.get('name'),str) and row.get('name')]
-        if names:usage['configuredProviders']=names
+        document=json.loads(listed.stdout)
+        configured=document.get('configured') if isinstance(document,dict) else None
+        if isinstance(configured,list):
+            names=_provider_names(row.get('name') for row in configured if isinstance(row,dict))
+            if names:usage['configuredProviders']=names
     except (OSError,ValueError,TypeError,subprocess.SubprocessError):pass
     return usage
 
@@ -175,50 +224,60 @@ def provider_item_id(provider):
 def provider_label(provider):
     return 'GPT' if provider=='openai' else str(provider)
 
+def _provider_names(names):
+    return list(dict.fromkeys(name.strip() for name in names if isinstance(name,str) and name.strip()))
+
 def sync_provider_items(config,report):
     """Sync provider names while preserving the order chosen in management UI."""
     if not isinstance(report,dict):return config
     providers=report.get('providers',{})
     if not isinstance(providers,dict):return config
-    # Return a distinct value so callers can reliably detect and persist
-    # provider additions, removals, label updates, and order changes.
     config=copy.deepcopy(config)
-    existing_items=[i for i in config.get('items',[]) if i.get('type')=='opencodex_today']
-    existing={i.get('provider'):i for i in existing_items}
-    # OpenCodex output order may change between refreshes. Keep providers already
-    # known to the config in their management-page order, then append genuinely
-    # new providers in the order first reported by OpenCodex.
     configured=report.get('configuredProviders')
-    authoritative=[provider for provider in configured if isinstance(provider,str)] if isinstance(configured,list) else None
-    available=authoritative or list(providers)
-    provider_order=[i.get('provider') for i in existing_items if authoritative is None or i.get('provider') in available]
-    provider_order.extend(provider for provider in available if provider not in existing)
-    dynamic=[]
-    for provider in provider_order:
-        item=existing.get(provider)
-        if item is None:
-            item={'id':provider_item_id(provider),'type':'opencodex_today','provider':provider,'enabled':True,'gapAfter':config.get('gap',3),'autoProvider':True,'label':provider_label(provider)[:14]}
-        elif item.get('autoProvider'):
-            item['label']=provider_label(provider)[:14]
-        dynamic.append(item)
-    old_auto=existing_items
-    kept=[i for i in config.get('items',[]) if i not in old_auto]
-    quota=[i for i in kept if i.get('type')=='weekly_quota']
-    before=kept[:kept.index(quota[0])] if quota else kept
-    after=kept[kept.index(quota[0]):] if quota else []
-    config['items']=before+dynamic+after
+    authoritative=_provider_names(configured) if isinstance(configured,list) else []
+    # Only a nonempty configured list can remove providers. Same-name rows
+    # have independent IDs and settings, so deduplicate discoveries only.
+    items=[]
+    present=set()
+    insert_at=None
+    for item in config.get('items',[]):
+        if item['type']=='opencodex_today':
+            insert_at=len(items)
+            item['provider']=item['provider'].strip()
+            if authoritative and item['provider'] not in authoritative:continue
+            present.add(item['provider'])
+            insert_at+=1
+        elif item['type']=='weekly_quota' and insert_at is None:
+            insert_at=len(items)
+        items.append(item)
+    if insert_at is None:insert_at=len(items)
+    used={item['id'] for item in items}
+    for provider in authoritative or _provider_names(providers):
+        if len(items)>=MAX_ITEMS:break
+        if provider in present:continue
+        base=key=provider_item_id(provider)
+        suffix=2
+        while key in used:
+            key=f'{base}_{suffix}'
+            suffix+=1
+        used.add(key)
+        items.insert(insert_at,{'id':key,'type':'opencodex_today','provider':provider,'enabled':True,
+                                'gapAfter':config.get('gap',3),'autoProvider':True,'label':provider_label(provider)[:14]})
+        insert_at+=1
+    if not items:return config
+    config['items']=items
     return validate_config(config)
 
 
 def item_usage(snapshot, provider, now=None, max_age=180):
     now = now or dt.datetime.now().astimezone()
-    if not snapshot or snapshot['date'] != now.date().isoformat() or not 0 <= now.timestamp()-snapshot['updatedAt'] <= max_age:
+    if not isinstance(snapshot,dict) or snapshot.get('date')!=now.date().isoformat():return None
+    stamp=snapshot.get('updatedAt')
+    providers=snapshot.get('providers')
+    if not isinstance(providers,dict) or type(stamp) not in (int,float) or not 0<=now.timestamp()-stamp<=max_age:
         return None
-    row=snapshot['providers'].get(provider)
-    if row is None:
-        if snapshot['partial']:
-            return None
+    if provider not in providers:
+        if snapshot.get('partial') is not False:return None
         return {'totalTokens':0,'requests':0,'reportedRequests':0,'inputTokens':0,'outputTokens':0,'cachedInputTokens':0}
-    if row['requests'] and not row['reportedRequests']:
-        return None
-    return row
+    row=providers[provider]
+    return row if known_total(row) else None
